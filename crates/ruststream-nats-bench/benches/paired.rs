@@ -9,7 +9,8 @@
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    clippy::future_not_send
+    clippy::future_not_send,
+    clippy::significant_drop_tightening
 )]
 //! What this crate costs over the `async-nats` client it wraps, and what the runtime costs over
 //! this crate.

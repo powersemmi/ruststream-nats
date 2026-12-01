@@ -6,7 +6,8 @@
     unused_qualifications,
     unreachable_pub,
     clippy::must_use_candidate,
-    clippy::needless_pass_by_value
+    clippy::needless_pass_by_value,
+    clippy::significant_drop_tightening
 )]
 //! Consuming in batches of 64: each batch is one `JetStream` pull fetch of up to 64 messages, the
 //! handler is handed a slice, and the runtime acks every delivery in it.

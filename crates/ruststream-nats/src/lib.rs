@@ -10,6 +10,7 @@ mod jetstream;
 mod message;
 mod publisher;
 mod request_reply;
+mod requester;
 mod subject;
 mod subscriber;
 
@@ -24,6 +25,7 @@ pub use jetstream::{
 };
 pub use message::{CoreMessage, JetStreamMessage, NatsMessage, PARTITION_KEY_HEADER};
 pub use publisher::{NatsPublish, NatsPublishPolicy, NatsPublisher};
+pub use requester::{NatsPendingResponse, NatsRequest, NatsRequester, NatsTimedRequest};
 pub use subject::{
     CoreSubject, CoreWildcard, DeliverPolicy, JetStreamSubject, NatsSubscription, NonZeroDuration,
 };

@@ -3,7 +3,7 @@
 //! `use ruststream_nats::prelude::*;` carries the core's own prelude plus this crate's broker, its
 //! three subscription descriptors ([`CoreSubject`], [`CoreWildcard`], [`JetStreamSubject`]), the
 //! publish policies ([`Publish`] for plain Core NATS, [`JetStreamPublish`] for a stream), the
-//! [`RequestReply`] capability [`Publish`] serves, and the steps of a per-message `JetStream`
+//! [`Requester`] capability [`Request`] serves, and the steps of a per-message `JetStream`
 //! setting. The
 //! [Prelude](https://powersemmi.github.io/ruststream-nats/latest/components/broker/prelude/)
 //! page shows it in a service.
@@ -11,7 +11,7 @@
 //! # Two vocabularies, two files
 //!
 //! A handler body imports `ruststream::prelude::*` and bounds an injected slot with the
-//! **capability trait** it needs (`Out<impl Publisher>`, `Out<impl RequestReply>`), so it names no
+//! **capability trait** it needs (`Out<impl Publisher>`, `Out<impl Requester>`), so it names no
 //! broker type at all. A mount site imports this prelude, which carries the core one plus the
 //! **policies** under their concept names: [`Publish`] is whatever plain publishing is on this
 //! transport, and [`JetStreamPublish`] keeps its own name. Include sites therefore read the same on
@@ -73,15 +73,16 @@
 pub use ruststream::prelude::*;
 
 // The manifest layer: the capability traits this broker implements on its live values, named here
-// so the glob that carries the policies also puts their operations in scope. `RequestReply` is
+// so the glob that carries the policies also puts their operations in scope. `Requester` is
 // also in the core prelude - it is named again because the manifest is this crate's statement
 // about what its publisher can do, not a hole in the core glob.
-pub use ruststream::RequestReply;
+pub use ruststream::Requester;
 
 // The plain policy arrives under the uniform mount-site name; `JetStreamPublish` keeps its own,
 // because JetStream is the concept rather than this broker's word for one. The prefixed originals
 // stay at the crate root, for prose and for a file that wants to say NATS out loud.
 pub use crate::NatsPublish as Publish;
+pub use crate::NatsRequest as Request;
 pub use crate::{
     CoreSubject, CoreWildcard, JetStreamOptions, JetStreamPublish, JetStreamPublishSteps,
     JetStreamSubject, NatsBroker, NonZeroDuration,

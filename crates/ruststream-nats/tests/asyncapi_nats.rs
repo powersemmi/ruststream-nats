@@ -6,6 +6,8 @@
 
 #![cfg(feature = "asyncapi")]
 
+use std::time::Duration;
+
 use ruststream::asyncapi::build_spec;
 use ruststream::conformance::{harness, message_shape};
 use ruststream::nonzero;
@@ -89,6 +91,51 @@ fn document() -> serde_json::Value {
         .to_json()
         .expect("the document must serialize");
     serde_json::from_str(&json).expect("the document must be valid JSON")
+}
+
+#[derive(Deserialize)]
+struct Quote {
+    price: u64,
+}
+
+#[derive(Serialize, Outgoing)]
+#[outgoing(name = "prices.quote", response = Quote)]
+struct QuoteRequest {
+    id: u64,
+}
+
+#[derive(OutSlot)]
+#[publishes(QuoteRequest)]
+struct Pricing;
+
+#[subscriber("orders.priced")]
+async fn price(order: &Order, Out(pricing): Out<impl Requester, Pricing>) -> HandlerOutcome {
+    match pricing
+        .message(&QuoteRequest { id: order.id })
+        .request()
+        .response()
+        .await
+    {
+        Ok(quote) if quote.price > 0 => HandlerOutcome::ack(),
+        _ => HandlerOutcome::retry(),
+    }
+}
+
+/// A request says where its response goes: the header its inbox travels in.
+#[test]
+fn a_request_reports_the_header_its_response_address_travels_in() {
+    let server = || NatsBroker::new("nats://nats.example.com:4222");
+    let info = || AppInfo::new("orders", "1.0.0");
+    let plain =
+        RustStream::new(info()).with_broker(server(), |b| b.include(price).out(Pricing, Request));
+    let timed = RustStream::new(info()).with_broker(server(), |b| {
+        b.include(price)
+            .out(Pricing, Request.timeout(Duration::from_secs(1)))
+    });
+    for document in [build_spec(&plain), build_spec(&timed)] {
+        let json = document.to_json().expect("serializes");
+        assert!(json.contains("$message.header#/reply-to"), "got {json}");
+    }
 }
 
 // --8<-- [start:queue_group]

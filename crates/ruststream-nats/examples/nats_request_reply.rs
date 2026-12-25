@@ -1,18 +1,18 @@
-//! Request-reply over Core NATS: a handler sends a request through its `RequestReply` slot and
-//! awaits the answer, which NATS routes back to the request's inbox.
+//! Request-reply over Core NATS: a handler sends a request through its `Requester` slot and
+//! awaits the response, which NATS routes back to the request's inbox.
 //!
-//! The price service answers in the same app here; any NATS responder answers the same way,
+//! The price service responds in the same app here; any NATS responder does it the same way,
 //! `nats reply prices.quote '{"cents":250}'` included.
 //!
 //! ```text
 //! nats stream add ORDERS --subjects 'orders.placed' --defaults
 //! cargo test --example nats_request_reply --features testing
-//! cargo run --example nats_request_reply -- run
+//! cargo run --example nats_request_reply --features testing -- run
 //! ```
 
 use std::time::Duration;
 
-use ruststream::OutgoingMessage;
+use ruststream::runtime::RequestError;
 use ruststream_nats::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -23,13 +23,14 @@ struct Order {
     item: String,
 }
 
-/// What the price service is asked.
-#[derive(Debug, PartialEq, Deserialize, Serialize)]
-struct Ask {
+/// What the price service is sent.
+#[derive(Debug, PartialEq, Deserialize, Serialize, Outgoing)]
+#[outgoing(name = "prices.quote", response = Quote)]
+struct PriceRequest {
     item: String,
 }
 
-/// What the price service answers.
+/// What the price service returns.
 #[derive(Debug, PartialEq, Deserialize, Serialize, Outgoing)]
 struct Quote {
     cents: u64,
@@ -44,28 +45,26 @@ struct Priced {
 
 // --8<-- [start:request]
 #[derive(OutSlot)]
-#[publishes(Priced)]
+#[publishes(PriceRequest, Priced)]
 struct Pricing;
 
-/// Asks the price service for the price of the order's item, then publishes the priced order
-/// through the same slot. No answer within two seconds puts the order back in its stream.
+/// Requests the price service for the price of the order's item, then publishes the priced order
+/// through the same slot. No response within two seconds puts the order back in its stream.
 #[subscriber(JetStreamSubject::new("orders.placed", "ORDERS").durable("pricer"))]
-async fn price(order: &Order, Out(pricing): Out<impl RequestReply, Pricing>) -> HandlerOutcome {
-    let Ok(ask) = serde_json::to_vec(&Ask {
+async fn price(order: &Order, Out(pricing): Out<impl Requester, Pricing>) -> HandlerOutcome {
+    let request = PriceRequest {
         item: order.item.clone(),
-    }) else {
-        return HandlerOutcome::drop();
     };
-    let request = OutgoingMessage::new("prices.quote", ask.as_slice());
-    let answer = match pricing.request(request, Duration::from_secs(2)).await {
-        Ok(answer) => answer,
+    let quote = match pricing.message(&request).request().response().await {
+        Ok(quote) => quote,
+        Err(RequestError::Decode(err)) => {
+            tracing::warn!(order.id, %err, "the response is not a quote");
+            return HandlerOutcome::drop();
+        }
         Err(err) => {
             tracing::warn!(order.id, %err, "no price, redelivering");
             return HandlerOutcome::retry();
         }
-    };
-    let Ok(quote) = serde_json::from_slice::<Quote>(answer.payload()) else {
-        return HandlerOutcome::drop();
     };
     let priced = Priced {
         id: order.id,
@@ -78,33 +77,12 @@ async fn price(order: &Order, Out(pricing): Out<impl RequestReply, Pricing>) -> 
 }
 // --8<-- [end:request]
 
-/// The slot a quote leaves through, to the inbox each request names.
-#[derive(OutSlot)]
-#[publishes(Quote)]
-struct Answers;
-
-/// The price service: every item costs 2.50 here. The request names its inbox in the `reply-to`
-/// header, and the answer goes there.
-#[subscriber("prices.quote")]
-async fn quote_price(
-    ask: &Ask,
-    ctx: &mut Context<'_>,
-    Out(answers): Out<impl Publisher, Answers>,
-) -> HandlerOutcome {
-    let Some(inbox) = ctx.headers().reply_to().map(str::to_owned) else {
-        return HandlerOutcome::drop();
-    };
-    tracing::info!(item = %ask.item, "quoting");
-    if answers
-        .message(&Quote { cents: 250 })
-        .to(inbox)
-        .publish()
-        .await
-        .is_err()
-    {
-        return HandlerOutcome::retry();
-    }
-    HandlerOutcome::ack()
+/// The price service: every item costs 2.50 here. `prices.unrouted` takes the response to a message
+/// that names no inbox.
+#[subscriber("prices.quote", reply("prices.unrouted"))]
+async fn quote_price(request: &PriceRequest) -> Quote {
+    tracing::info!(item = %request.item, "quoting");
+    Quote { cents: 250 }
 }
 
 // --8<-- [start:app]
@@ -113,11 +91,12 @@ fn app() -> impl App {
     RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(
         NatsBroker::new("nats://localhost:4222"),
         |b| {
-            // The plain policy pairs into the Core publisher, which also serves requests.
+            // The request policy pairs into a publisher that sends requests, and publishes too.
             b.include(price)
-                .out(Pricing, Publish)
+                .out(Pricing, Request.timeout(Duration::from_secs(2)))
                 .include(quote_price)
-                .out(Answers, Publish)
+                .out_reply(Publish)
+                .transform(ToRequester)
         },
     )
 }

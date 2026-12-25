@@ -6,6 +6,8 @@
 //! names. Each probe below asks for one name in the position its vocabulary gives it, so a
 //! re-export that shifted a name would fail here rather than in a user's file.
 
+use std::time::Duration;
+
 use ruststream_nats::prelude::*;
 
 /// The routes-side name: `Publish` is this broker's plain publish policy, a value a mount site
@@ -27,9 +29,40 @@ fn _jetstream_publish_is_a_policy_too() {
 /// handler writes on an injected slot (`Out<impl Publisher>`). It must survive this glob.
 fn _publisher_is_the_core_capability<T: Publisher>() {}
 
-/// `RequestReply` is the capability this prelude deliberately carries beside the core's: a handler
+/// `Request` is the policy of a slot that sends requests, under the name every broker with a `Requester`
+/// gives it.
+fn _request_is_this_brokers_policy() {
+    let _: Request = Request;
+}
+
+/// `Requester` is the capability this prelude deliberately carries beside the core's: a handler
 /// bounding a slot with it compiles here because NATS correlates replies natively.
-fn _request_reply_is_the_core_capability<T: RequestReply>() {}
+fn _requester_is_the_core_capability<T: Requester>() {}
+
+/// `RequestReply` is deprecated, and a service written before `Requester` still bounds its slot
+/// with it, so the prelude carries it until it is removed.
+#[allow(deprecated)] // the deprecated name is the subject
+mod the_deprecated_request_capability {
+    use super::*;
+
+    fn _request_reply_is_still_carried<T: RequestReply>() {}
+
+    #[subscriber("prices.asked")]
+    async fn ask(_id: &u64, Out(pricing): Out<impl RequestReply>) -> HandlerOutcome {
+        let request = ruststream::OutgoingMessage::new("prices", Default::default());
+        match pricing.request(request, Duration::from_secs(1)).await {
+            Ok(_) => HandlerOutcome::ack(),
+            Err(_) => HandlerOutcome::drop(),
+        }
+    }
+
+    fn _a_slot_bounded_by_it_mounts_with_publish() -> RustStream {
+        RustStream::new(AppInfo::new("prices", "0.1.0"))
+            .with_broker(NatsBroker::new("nats://localhost:4222"), |b| {
+                b.include(ask).out(DefaultSlot, Publish)
+            })
+    }
+}
 
 /// `PublishPolicy` is the core's declaration half of a publisher; this crate's policies implement
 /// it rather than replacing the name.

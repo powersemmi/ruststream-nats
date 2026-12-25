@@ -720,46 +720,41 @@ impl Bus {
         Ok(stored)
     }
 
-    /// Opens a request's inbox, or answers "no responders" when nothing would answer: no Core
-    /// subscription this connection's publish reaches, and no stream that stores the subject.
-    fn open_inbox(
-        self: &Arc<Self>,
-        subject: &str,
-        inbox: SubjectPattern,
-    ) -> Result<Feed, NatsError> {
+    /// Opens a request's inbox, or nothing where nobody would respond (the server's "no
+    /// responders"): no Core subscription this connection's publish reaches, and no stream that
+    /// stores the subject.
+    fn open_inbox(self: &Arc<Self>, subject: &str, inbox: SubjectPattern) -> Option<Feed> {
         let mut state = self.state();
         let responders = !self.settings.no_echo
             && state.subscriptions.values().any(|subscription| {
                 subscription.kind == Kind::Core && subscription.pattern.matches(subject)
             });
         if !responders && state.capturing(subject).is_none() {
-            return Err(NatsError::Publish("no responders".into()));
+            return None;
         }
         let feed = self.register(&mut state, inbox, None, Kind::Inbox).0;
         drop(state);
-        Ok(feed)
+        Some(feed)
     }
 
     /// A request: the message goes out with a fresh inbox as its reply subject, and the first
-    /// message on the inbox is the answer.
+    /// message on the inbox, which is handed back, is the response. There is no inbox where nothing
+    /// is subscribed to the subject.
     ///
     /// # Errors
     ///
-    /// What [`publish`](Self::publish) refuses; [`NatsError::Publish`] at once when nothing is
-    /// subscribed to the subject (the server's "no responders"); [`NatsError::RequestTimeout`]
-    /// when no answer arrives within `timeout`.
-    pub(crate) async fn request(
+    /// What [`publish`](Self::publish) refuses.
+    pub(crate) fn open_request(
         self: &Arc<Self>,
         subject: &str,
         payload: Bytes,
         headers: &HeaderMap,
-        timeout: Duration,
-    ) -> Result<async_nats::Message, NatsError> {
+    ) -> Result<Option<Feed>, NatsError> {
         self.ensure_live(subject)?;
         let inbox = format!("{}.{}", self.settings.inbox_prefix, self.next_id());
         let pattern =
             SubjectPattern::parse(&inbox).map_err(|err| NatsError::Publish(Box::new(err)))?;
-        let mut feed = self.open_inbox(subject, pattern)?;
+        let feed = self.open_inbox(subject, pattern);
         let stored = self.publish(
             subject,
             payload,
@@ -789,6 +784,25 @@ impl Bus {
                 Origin::External,
             )?;
         }
+        Ok(feed)
+    }
+
+    /// [`open_request`](Self::open_request), waiting `timeout` for the response.
+    ///
+    /// # Errors
+    ///
+    /// What `open_request` refuses; [`NatsError::Publish`] at once when nothing is subscribed to the
+    /// subject; [`NatsError::RequestTimeout`] when no response arrives in time.
+    pub(crate) async fn request(
+        self: &Arc<Self>,
+        subject: &str,
+        payload: Bytes,
+        headers: &HeaderMap,
+        timeout: Duration,
+    ) -> Result<async_nats::Message, NatsError> {
+        let Some(mut feed) = self.open_request(subject, payload, headers)? else {
+            return Err(NatsError::no_responders());
+        };
         match tokio::time::timeout(timeout, feed.recv()).await {
             Ok(Some(delivery)) => Ok(delivery.message),
             Ok(None) => Err(NatsError::Closed {

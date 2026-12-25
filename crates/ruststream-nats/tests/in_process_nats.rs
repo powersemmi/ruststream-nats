@@ -15,22 +15,22 @@ use std::time::Duration;
 
 use async_nats::ConnectOptions;
 use futures::{FutureExt, Stream, StreamExt};
-use ruststream::runtime::{App, AppInfo, HandlerOutcome, PublishExt, RustStream};
+use ruststream::runtime::{App, AppInfo, HandlerOutcome, PublishExt, RequestError, RustStream};
 use ruststream::testing::{InProcess, TestApp, expect_published};
 use ruststream::{
     AckError, BatchSubscriber, BytesMut, ConnectedBroker, FromFramework, HeaderMap,
-    IncomingMessage, Outgoing, OutgoingMessage, Partitioned, Publisher, RequestReply, Settle,
-    Subscriber, nonzero, subscriber,
+    IncomingMessage, Outgoing, OutgoingMessage, Partitioned, Publisher, Settle, Subscriber,
+    nonzero, subscriber,
 };
 use ruststream_nats::{
     ConnectedNatsBroker, CoreSubject, CoreWildcard, DeliverPolicy, JetStreamOptions,
     JetStreamPublish, JetStreamPublishSteps, JetStreamSubject, NatsBroker, NatsError, NatsMessage,
-    NatsPublish, NatsSubscriber, NonZeroDuration, PARTITION_KEY_HEADER,
+    NatsPublish, NatsRequest, NatsSubscriber, NonZeroDuration, PARTITION_KEY_HEADER,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::lent::Lent;
-use crate::raw::{raw, refusal, store};
+use crate::raw::{raw, refusal, request, store};
 
 const WAIT: Duration = Duration::from_secs(1);
 
@@ -995,12 +995,15 @@ async fn request_reply_round_trip() {
         .await
         .expect("subscribe echo");
     let responder_publisher = broker.publisher(NatsPublish);
-    let publisher = broker.publisher(NatsPublish);
+    let requester = broker.publisher(NatsRequest);
 
-    let request = publisher.request(
-        OutgoingMessage::new("echo", b"hello"),
-        Duration::from_secs(1),
-    );
+    let hello = request(b"hello");
+    let request = requester
+        .message(&hello)
+        .to("echo")
+        .timeout(Duration::from_secs(1))
+        .request()
+        .response();
     let answer = async {
         let mut stream = Box::pin(responder.stream());
         let req = next_message(&mut stream).await;
@@ -1019,7 +1022,7 @@ async fn request_reply_round_trip() {
             .expect("reply");
     };
     let (reply, ()) = tokio::join!(request, answer);
-    assert_eq!(reply.expect("reply").payload(), b"reply:hello");
+    assert_eq!(reply.expect("reply").bytes(), b"reply:hello");
 }
 
 // A request to a subject nobody subscribes to is answered by the server at once.
@@ -1027,13 +1030,16 @@ async fn request_reply_round_trip() {
 async fn a_request_nobody_subscribes_to_has_no_responders() {
     let broker = connected().await;
     let err = broker
-        .publisher(NatsPublish)
-        .request(
-            OutgoingMessage::new("echo.absent", b"hi"),
-            Duration::from_mins(1),
-        )
+        .publisher(NatsRequest)
+        .message(&request(b"hi"))
+        .to("echo.absent")
+        .timeout(Duration::from_mins(1))
+        .request()
+        .response()
         .await
         .expect_err("no responders");
+    // The request left, and the server reported that nobody serves the subject.
+    assert!(matches!(err, RequestError::Failed(_)), "got {err}");
     assert!(err.to_string().contains("no responders"), "got {err}");
 }
 
@@ -1045,14 +1051,15 @@ async fn a_request_nobody_answers_times_out() {
         .await
         .expect("subscribe");
     let err = broker
-        .publisher(NatsPublish)
-        .request(
-            OutgoingMessage::new("echo.silent", b"hi"),
-            Duration::from_millis(50),
-        )
+        .publisher(NatsRequest)
+        .message(&request(b"hi"))
+        .to("echo.silent")
+        .timeout(Duration::from_millis(50))
+        .request()
+        .response()
         .await
         .expect_err("must time out");
-    assert!(matches!(err, NatsError::RequestTimeout), "got {err}");
+    assert!(matches!(err, RequestError::TimedOut), "got {err}");
 }
 
 // ------------------------------------------------------------------------------ what a delivery carries
@@ -1352,4 +1359,158 @@ async fn test_app_requeue_stays_balanced() {
         .settled(HandlerOutcome::ack());
 
     tb.shutdown().await.expect("shutdown");
+}
+
+// ------------------------------------------------------------------------------ pending responses
+
+#[tokio::test(start_paused = true)]
+async fn a_response_that_came_before_the_wait_is_kept() {
+    let broker = connected().await;
+    let mut responder = broker
+        .subscribe_with(CoreSubject::new("echo.early"))
+        .await
+        .expect("subscribe");
+    let requester = broker.publisher(NatsRequest);
+    let pending = requester
+        .message(&request(b"ping"))
+        .to("echo.early")
+        .timeout(Duration::from_millis(50))
+        .request()
+        .await
+        .expect("sent");
+
+    let heard = next_message(&mut Box::pin(responder.stream())).await;
+    broker
+        .publisher(NatsPublish)
+        .message(&raw(b"pong"))
+        .to(heard.headers().reply_to().expect("an inbox"))
+        .publish()
+        .await
+        .expect("respond");
+    // Past the time the request was given: what is already here is still its response.
+    tokio::time::advance(Duration::from_secs(1)).await;
+
+    let response = pending.response().await.expect("kept");
+    assert_eq!(response.bytes(), b"pong");
+}
+
+#[tokio::test]
+async fn dropping_a_pending_response_unsubscribes_its_inbox() {
+    let broker = connected().await;
+    let mut responder = broker
+        .subscribe_with(CoreSubject::new("echo.dropped"))
+        .await
+        .expect("subscribe");
+    let requester = broker.publisher(NatsRequest);
+    let pending = requester
+        .message(&request(b"ping"))
+        .to("echo.dropped")
+        .request()
+        .await
+        .expect("sent");
+    let heard = next_message(&mut Box::pin(responder.stream())).await;
+    let inbox = heard.headers().reply_to().expect("an inbox").to_owned();
+
+    drop(pending);
+    broker
+        .publisher(NatsPublish)
+        .message(&raw(b"pong"))
+        .to(&inbox)
+        .publish()
+        .await
+        .expect("a response nobody waits for is still accepted");
+
+    drop(responder);
+    let closed = broker.shutdown().await.expect("shutdown");
+    // The request reached its responder; the response reached nobody.
+    assert_eq!(closed.messages_received(), 1);
+}
+
+#[tokio::test]
+async fn a_request_waiting_when_the_connection_goes_fails_with_closed() {
+    let broker = connected().await;
+    let _silent = broker
+        .subscribe_with(CoreSubject::new("echo.lost"))
+        .await
+        .expect("subscribe");
+    let requester = broker.publisher(NatsRequest);
+    let pending = requester
+        .message(&request(b"ping"))
+        .to("echo.lost")
+        .request()
+        .await
+        .expect("sent");
+
+    broker.shutdown().await.expect("shutdown");
+
+    let err = pending
+        .response()
+        .await
+        .expect_err("the connection is gone");
+    assert!(
+        matches!(err, RequestError::Failed(NatsError::Closed { .. })),
+        "got {err}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_time_of_a_request_counts_from_its_sending() {
+    let broker = connected().await;
+    let _silent = broker
+        .subscribe_with(CoreSubject::new("echo.late"))
+        .await
+        .expect("subscribe");
+    let requester = broker.publisher(NatsRequest);
+    let pending = requester
+        .message(&request(b"ping"))
+        .to("echo.late")
+        .timeout(Duration::from_millis(50))
+        .request()
+        .await
+        .expect("sent");
+    tokio::time::advance(Duration::from_millis(100)).await;
+
+    let waiting = tokio::time::Instant::now();
+    let err = pending.response().await.expect_err("time is up");
+
+    assert!(matches!(err, RequestError::TimedOut), "got {err}");
+    assert_eq!(waiting.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test]
+async fn a_refused_request_keeps_its_error() {
+    let broker = connected().await;
+    let requester = broker.publisher(NatsRequest);
+    let mut headers = HeaderMap::new();
+    headers.insert("x-note", "two\nlines");
+
+    let err = requester
+        .message(&request(b"ping"))
+        .to("echo.refused")
+        .with_headers(headers)
+        .request()
+        .await
+        .expect_err("a header with a newline has no NATS form");
+    let RequestError::NotSent(err) = err else {
+        panic!("the request never left, got {err}");
+    };
+    assert!(
+        matches!(refusal(&err), NatsError::Publish(_)) && err.to_string().contains("x-note"),
+        "got {err}"
+    );
+
+    broker.shutdown().await.expect("shutdown");
+    let err = requester
+        .message(&request(b"ping"))
+        .to("echo.refused")
+        .request()
+        .await
+        .expect_err("the broker has shut down");
+    let RequestError::NotSent(err) = err else {
+        panic!("the request never left, got {err}");
+    };
+    assert!(
+        matches!(refusal(&err), NatsError::Closed { .. }),
+        "got {err}"
+    );
 }

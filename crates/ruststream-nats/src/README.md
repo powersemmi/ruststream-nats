@@ -119,12 +119,13 @@ item's own documentation keeps the detail.
 - [message_id][c-message-id]: [`JetStreamPublishSteps::message_id`], a deduplication id carried
   in [`JetStreamOptions`].
 - [Expectations][c-expectations]: the `expect_last_*` steps of [`JetStreamPublishSteps`].
-- [publish_ack][c-publish-ack]: [`JetStreamPublisher::publish_ack`] and its [`PublishAck`].
+- [status][c-publish-ack]: [`JetStreamPublishSteps::status`], which reads the stream's
+  [`PublishAck`].
 
 ## Request-reply
 
-- [RequestReply][c-request-reply]: `request` on [`NatsPublisher`], answered on an inbox.
-- [Responders][c-responders]: a handler that answers on the inbox of each request.
+- [Requester][c-request-reply]: a request through [`NatsRequest`], whose response comes to an inbox.
+- [Responders][c-responders]: a handler that responds on the inbox of each request.
 
 ## Tooling
 

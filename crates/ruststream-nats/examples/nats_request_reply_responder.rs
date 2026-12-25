@@ -1,9 +1,9 @@
-//! Answering a NATS request: the request carries its inbox in the `reply-to` header, and the
-//! responder publishes the answer to that subject through an injected slot.
+//! Responding to a NATS request: the request carries its inbox in the `reply-to` header, and the
+//! responder publishes the response to that subject through an injected slot.
 //!
 //! ```text
 //! cargo test --example nats_request_reply_responder --features testing
-//! cargo run --example nats_request_reply_responder -- run
+//! cargo run --example nats_request_reply_responder --features testing -- run
 //! nats request prices.quote '{"item":"lamp"}'
 //! ```
 

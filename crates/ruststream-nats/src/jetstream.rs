@@ -17,6 +17,10 @@ use std::future::{Future, ready};
 use std::sync::Arc;
 
 use async_nats::jetstream::Context;
+#[cfg(feature = "testing")]
+use async_nats::jetstream::context::{
+    PublishError as StreamError, PublishErrorKind as StreamErrorKind,
+};
 use async_nats::jetstream::message::PublishMessage;
 use bytes::BytesMut;
 #[cfg(feature = "testing")]
@@ -692,9 +696,9 @@ impl JetStreamPublisher {
             )
             .map_err(consumed)?
             .ok_or_else(|| {
-                consumed(NatsError::JetStream(
-                    "no stream found for given subject".into(),
-                ))
+                consumed(NatsError::JetStream(Box::new(StreamError::new(
+                    StreamErrorKind::StreamNotFound,
+                ))))
             })?;
         Ok(PublishAck {
             stream: stored.stream,

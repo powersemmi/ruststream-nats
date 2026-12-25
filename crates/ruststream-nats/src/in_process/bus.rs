@@ -9,6 +9,13 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_nats::jetstream::consumer::DeliverPolicy;
+use async_nats::jetstream::context::{
+    PublishError as StreamError, PublishErrorKind as StreamErrorKind,
+};
+use async_nats::{
+    PublishError as ClientError, PublishErrorKind as ClientErrorKind, RequestError,
+    RequestErrorKind,
+};
 use bytes::Bytes;
 use ruststream::testing::Coordinator;
 use ruststream::{HeaderMap, RawMessage};
@@ -99,6 +106,25 @@ struct StoredMessage {
     at: SystemTime,
 }
 
+/// The refusal of a publish as the client's one-call request reports it: the same reason, under
+/// the request's own error type.
+fn as_request_refusal(error: NatsError) -> NatsError {
+    let NatsError::Publish(source) = error else {
+        return error;
+    };
+    match source.downcast::<ClientError>() {
+        Ok(refused) => {
+            let kind = match refused.kind() {
+                ClientErrorKind::InvalidSubject => RequestErrorKind::InvalidSubject,
+                ClientErrorKind::MaxPayloadExceeded => RequestErrorKind::MaxPayloadExceeded,
+                ClientErrorKind::Send => RequestErrorKind::Other,
+            };
+            NatsError::Publish(Box::new(RequestError::with_source(kind, refused)))
+        }
+        Err(source) => NatsError::Publish(source),
+    }
+}
+
 /// A stream as the bus knows it: the filters its consumers read, and what it stored.
 struct Stream {
     name: String,
@@ -134,7 +160,7 @@ impl Stream {
         &mut self,
         message: &async_nats::Message,
         headers: &HeaderMap,
-    ) -> Result<Stored, String> {
+    ) -> Result<Stored, StreamError> {
         let now = Instant::now();
         self.message_ids
             .retain(|_, (_, at)| now.duration_since(*at) < DUPLICATE_WINDOW);
@@ -151,21 +177,30 @@ impl Stream {
         if let Some(expected) = number(headers, EXPECTED_LAST_SEQUENCE)?
             && expected != self.last_sequence
         {
-            return Err(format!("wrong last sequence: {}", self.last_sequence));
+            return Err(StreamError::with_source(
+                StreamErrorKind::WrongLastSequence,
+                format!("wrong last sequence: {}", self.last_sequence),
+            ));
         }
         let subject = message.subject.as_str();
         if let Some(expected) = number(headers, EXPECTED_LAST_SUBJECT_SEQUENCE)? {
             let last = self.subject_sequences.get(subject).copied().unwrap_or(0);
             if expected != last {
-                return Err(format!("wrong last sequence: {last}"));
+                return Err(StreamError::with_source(
+                    StreamErrorKind::WrongLastSequence,
+                    format!("wrong last sequence: {last}"),
+                ));
             }
         }
         if let Some(expected) = text(headers, EXPECTED_LAST_MESSAGE_ID)
             && self.last_message_id.as_deref() != Some(expected.as_str())
         {
-            return Err(format!(
-                "wrong last msg ID: {}",
-                self.last_message_id.as_deref().unwrap_or_default()
+            return Err(StreamError::with_source(
+                StreamErrorKind::WrongLastMessageId,
+                format!(
+                    "wrong last msg ID: {}",
+                    self.last_message_id.as_deref().unwrap_or_default()
+                ),
             ));
         }
         self.last_sequence += 1;
@@ -234,13 +269,12 @@ fn text(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn number(headers: &HeaderMap, name: &str) -> Result<Option<u64>, String> {
+fn number(headers: &HeaderMap, name: &str) -> Result<Option<u64>, StreamError> {
     text(headers, name)
         .map(|value| {
-            value
-                .trim()
-                .parse()
-                .map_err(|_| format!("invalid {name}: {value}"))
+            value.trim().parse().map_err(|_| {
+                StreamError::with_source(StreamErrorKind::Other, format!("invalid {name}: {value}"))
+            })
         })
         .transpose()
 }
@@ -594,8 +628,18 @@ impl Bus {
         payload: Bytes,
         headers: &HeaderMap,
         reply: Option<&str>,
+        mode: PublishMode,
     ) -> Result<async_nats::Message, NatsError> {
-        check_publish(subject).map_err(|err| NatsError::Publish(Box::new(err)))?;
+        check_publish(subject).map_err(|err| match mode {
+            PublishMode::Core => NatsError::Publish(Box::new(ClientError::with_source(
+                ClientErrorKind::InvalidSubject,
+                err,
+            ))),
+            PublishMode::JetStream => NatsError::Publish(Box::new(StreamError::with_source(
+                StreamErrorKind::Other,
+                err,
+            ))),
+        })?;
         let wire = headers_to_nats(headers)?;
         let header_length = if headers.is_empty() {
             0
@@ -609,10 +653,18 @@ impl Bus {
         };
         let length = header_length + payload.len();
         if length > MAX_PAYLOAD {
-            return Err(NatsError::Publish(
-                format!("Payload size limit of {MAX_PAYLOAD} exceeded by message size of {length}")
-                    .into(),
-            ));
+            let limit =
+                format!("Payload size limit of {MAX_PAYLOAD} exceeded by message size of {length}");
+            return Err(NatsError::Publish(match mode {
+                PublishMode::Core => Box::new(ClientError::with_source(
+                    ClientErrorKind::MaxPayloadExceeded,
+                    limit,
+                )),
+                PublishMode::JetStream => Box::new(StreamError::with_source(
+                    StreamErrorKind::MaxPayloadExceeded,
+                    limit,
+                )),
+            }));
         }
         Ok(async_nats::Message {
             subject: subject.into(),
@@ -646,7 +698,7 @@ impl Bus {
         origin: Origin,
     ) -> Result<Option<Stored>, NatsError> {
         self.ensure_live(subject)?;
-        let message = Self::frame(subject, payload, headers, reply)?;
+        let message = Self::frame(subject, payload, headers, reply, mode)?;
         let echo = origin == Origin::External || !self.settings.no_echo;
 
         let mut state = self.state();
@@ -656,9 +708,9 @@ impl Bus {
         let capturing = state.capturing(subject);
         let expected = text(headers, EXPECTED_STREAM);
         let target = match (&expected, capturing) {
-            (Some(expected), Some(index)) if state.streams[index].name != *expected => {
-                Err("expected stream does not match".to_owned())
-            }
+            (Some(expected), Some(index)) if state.streams[index].name != *expected => Err(
+                StreamError::with_source(StreamErrorKind::Other, "expected stream does not match"),
+            ),
             // A stream the bus knows serves the subjects its consumers read: naming it does not
             // make it take another one, and the server refuses such a publish. A stream no
             // consumer has named yet is taken at its word.
@@ -667,18 +719,15 @@ impl Bus {
             (_, Some(index)) => Ok(Some(state.streams[index].name.clone())),
             (None, None) => Ok(None),
         };
-        let stored = match (target, mode) {
-            (Ok(Some(stream)), _) => state.stream_mut(&stream).store(&message, headers),
-            (Ok(None), PublishMode::Core) => Err(String::new()),
-            (Ok(None), PublishMode::JetStream) => {
-                Err("no stream found for given subject".to_owned())
-            }
-            (Err(refusal), _) => Err(refusal),
-        };
+        let stored = target.and_then(|target| match target {
+            Some(stream) => state.stream_mut(&stream).store(&message, headers).map(Some),
+            None if mode == PublishMode::Core => Ok(None),
+            None => Err(StreamError::new(StreamErrorKind::StreamNotFound)),
+        });
         let stored = match (stored, mode) {
-            (Ok(stored), _) => Some(stored),
+            (Ok(stored), _) => stored,
             (Err(refusal), PublishMode::JetStream) => {
-                return Err(NatsError::JetStream(refusal.into()));
+                return Err(NatsError::JetStream(Box::new(refusal)));
             }
             (Err(_), PublishMode::Core) => None,
         };
@@ -800,8 +849,13 @@ impl Bus {
         headers: &HeaderMap,
         timeout: Duration,
     ) -> Result<async_nats::Message, NatsError> {
-        let Some(mut feed) = self.open_request(subject, payload, headers)? else {
-            return Err(NatsError::no_responders());
+        let Some(mut feed) = self
+            .open_request(subject, payload, headers)
+            .map_err(as_request_refusal)?
+        else {
+            return Err(NatsError::Publish(Box::new(RequestError::new(
+                RequestErrorKind::NoResponders,
+            ))));
         };
         match tokio::time::timeout(timeout, feed.recv()).await {
             Ok(Some(delivery)) => Ok(delivery.message),

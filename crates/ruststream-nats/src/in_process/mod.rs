@@ -32,6 +32,9 @@ mod subject;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use async_nats::jetstream::context::{GetStreamError, GetStreamErrorKind};
+use async_nats::jetstream::stream::{ConsumerError, ConsumerErrorKind};
+use async_nats::{ConnectError, ConnectErrorKind, SubscribeError, SubscribeErrorKind};
 use async_nats::{ConnectOptions, ServerAddr};
 use tokio::runtime::Handle;
 
@@ -57,7 +60,12 @@ use subject::{SubjectPattern, check_queue_group};
 /// Returns [`NatsError::Connect`] for an address the client does not parse, as `connect` does.
 pub(crate) fn connect(addrs: &str, options: &ConnectOptions) -> Result<Arc<Bus>, NatsError> {
     for addr in addrs.split(',') {
-        ServerAddr::from_str(addr.trim()).map_err(|err| NatsError::Connect(Box::new(err)))?;
+        ServerAddr::from_str(addr.trim()).map_err(|err| {
+            NatsError::Connect(Box::new(ConnectError::with_source(
+                ConnectErrorKind::ServerParse,
+                err,
+            )))
+        })?;
     }
     Ok(Bus::new(settings(options)?, Handle::current()))
 }
@@ -104,18 +112,41 @@ pub(crate) fn settings(options: &ConnectOptions) -> Result<Settings, NatsError> 
     })
 }
 
-/// A `JetStream` name the server accepts: a stream or a durable consumer.
-fn check_name(what: &str, name: &str) -> Result<(), NatsError> {
-    if name.is_empty()
-        || name
+/// A stream name the client accepts: it refuses any other before it asks the server.
+fn check_stream(name: &str) -> Result<(), NatsError> {
+    let kind = if name.is_empty() {
+        GetStreamErrorKind::EmptyName
+    } else if is_name(name) {
+        return Ok(());
+    } else {
+        GetStreamErrorKind::InvalidStreamName
+    };
+    Err(NatsError::JetStream(Box::new(GetStreamError::new(kind))))
+}
+
+/// A durable name the server accepts.
+fn check_durable(name: &str) -> Result<(), NatsError> {
+    if is_name(name) {
+        return Ok(());
+    }
+    // A space breaks the request the client sends, so it is the request that fails. The server
+    // answers the other characters itself, with an API error this kind stands in for.
+    let kind = if name.is_empty() || name.chars().any(char::is_whitespace) {
+        ConsumerErrorKind::Request
+    } else {
+        ConsumerErrorKind::Other
+    };
+    Err(NatsError::JetStream(Box::new(ConsumerError::with_source(
+        kind,
+        format!("invalid durable name `{name}`"),
+    ))))
+}
+
+fn is_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name
             .chars()
             .any(|c| c.is_whitespace() || matches!(c, '.' | '*' | '>' | '/' | '\\'))
-    {
-        return Err(NatsError::JetStream(
-            format!("invalid {what} name `{name}`").into(),
-        ));
-    }
-    Ok(())
 }
 
 /// The route a live subscription the server accepted takes, for the harness's routing.
@@ -153,10 +184,18 @@ pub(crate) fn subscribe<S: NatsSubscription>(
     bus.ensure_live(subject)?;
     match source.plan() {
         SubscriptionPlan::Core { queue_group } => {
-            let pattern = SubjectPattern::parse(subject)
-                .map_err(|err| NatsError::Subscribe(Box::new(err)))?;
+            let pattern = SubjectPattern::parse(subject).map_err(|err| {
+                NatsError::Subscribe(Box::new(SubscribeError::with_source(
+                    SubscribeErrorKind::InvalidSubject,
+                    err,
+                )))
+            })?;
             if let Some(queue) = queue_group {
-                check_queue_group(queue).map_err(|err| NatsError::Subscribe(Box::new(err)))?;
+                check_queue_group(queue).map_err(|_| {
+                    NatsError::Subscribe(Box::new(SubscribeError::new(
+                        SubscribeErrorKind::InvalidQueueName,
+                    )))
+                })?;
             }
             book.record(Route::core(subject, pattern.clone(), queue_group));
             let feed = bus.subscribe_core(pattern, queue_group);
@@ -170,12 +209,18 @@ pub(crate) fn subscribe<S: NatsSubscription>(
             deliver_policy,
             ..
         } => {
-            check_name("stream", stream)?;
+            check_stream(stream)?;
             if let Some(durable) = durable {
-                check_name("durable", durable)?;
+                check_durable(durable)?;
             }
-            let filter = SubjectPattern::parse(filter_subject)
-                .map_err(|err| NatsError::JetStream(Box::new(err)))?;
+            // The server reads the filter from the subject of the request that creates the
+            // consumer, so one it cannot read leaves the request unanswered.
+            let filter = SubjectPattern::parse(filter_subject).map_err(|err| {
+                NatsError::JetStream(Box::new(ConsumerError::with_source(
+                    ConsumerErrorKind::Request,
+                    err,
+                )))
+            })?;
             book.record(Route::jetstream(subject, filter.clone(), stream, durable));
             let (feed, requeue, consumer) = bus.subscribe_jetstream(ConsumerSpec {
                 stream,

@@ -401,9 +401,10 @@ impl ConnectedNatsBroker {
 
     /// A live publisher for `policy`.
     ///
-    /// [`NatsPublish`] pairs into the Core NATS publisher (request/reply included);
+    /// [`NatsPublish`] pairs into the Core NATS publisher, and [`NatsRequest`](crate::NatsRequest)
+    /// into the one that also sends requests;
     /// [`JetStreamPublish`](crate::JetStreamPublish) pairs into the `JetStream` publisher, which
-    /// awaits the stream's publish acknowledgement. Both are cheap to build and cheap to clone.
+    /// awaits the stream's publish acknowledgement. All are cheap to build and cheap to clone.
     ///
     /// # Examples
     ///

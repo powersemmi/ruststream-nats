@@ -1,10 +1,10 @@
 //! The service of `examples/nats_request_reply_responder.rs` written without `#[subscriber]`: the
-//! body implements `Handle`, reads the inbox from the delivery's headers and publishes the answer
+//! body implements `Handle`, reads the inbox from the delivery's headers and publishes the response
 //! through the slot it declared in the injections arena.
 //!
 //! ```text
 //! cargo test --example manual_nats_request_reply_responder --features testing
-//! cargo run --example manual_nats_request_reply_responder -- run
+//! cargo run --example manual_nats_request_reply_responder --features testing -- run
 //! nats request prices.quote '{"item":"lamp"}'
 //! ```
 

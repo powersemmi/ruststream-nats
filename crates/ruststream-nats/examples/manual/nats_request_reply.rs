@@ -1,17 +1,18 @@
 //! The service of `examples/nats_request_reply.rs` written without `#[subscriber]`: each body
 //! implements `Handle` and declares its slot in the injections arena, and the requester bounds its
-//! slot's publisher with `RequestReply`.
+//! slot's publisher with `Requester`.
 //!
 //! ```text
 //! nats stream add ORDERS --subjects 'orders.placed' --defaults
 //! cargo test --example manual_nats_request_reply --features testing
-//! cargo run --example manual_nats_request_reply -- run
+//! cargo run --example manual_nats_request_reply --features testing -- run
 //! ```
 
+use std::future::{Future, ready};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use ruststream::OutgoingMessage;
+use ruststream::runtime::RequestError;
 use ruststream::runtime::cli::run_main;
 use ruststream::schemars::JsonSchema;
 use ruststream_nats::prelude::*;
@@ -25,14 +26,15 @@ struct Order {
     item: String,
 }
 
-/// What the price service is asked.
-#[derive(Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+/// What the price service is sent.
+#[derive(Debug, PartialEq, Deserialize, Serialize, Outgoing, JsonSchema)]
 #[schemars(crate = "ruststream::schemars")]
-struct Ask {
+#[outgoing(name = "prices.quote", response = Quote)]
+struct PriceRequest {
     item: String,
 }
 
-/// What the price service answers.
+/// What the price service returns.
 #[derive(Debug, PartialEq, Deserialize, Serialize, Outgoing, JsonSchema)]
 #[schemars(crate = "ruststream::schemars")]
 struct Quote {
@@ -49,16 +51,16 @@ struct Priced {
 
 // --8<-- [start:request]
 #[derive(OutSlot)]
-#[publishes(Priced)]
+#[publishes(PriceRequest, Priced)]
 struct Pricing;
 
-/// Asks the price service for the price of the order's item, then publishes the priced order
-/// through the same slot. No answer within two seconds puts the order back in its stream.
+/// Requests the price service for the price of the order's item, then publishes the priced order
+/// through the same slot. No response within two seconds puts the order back in its stream.
 struct Price;
 
 impl<Entry> Handle<Order, (), Outs<(Entry,)>> for Price
 where
-    Entry: OutEntry<Pricing, Wire: RequestReply>,
+    Entry: OutEntry<Pricing, Wire: Requester>,
 {
     async fn handle(
         &self,
@@ -67,20 +69,21 @@ where
         _ctx: &mut Context<'_>,
     ) -> Result<(), HandlerOutcome> {
         let pricing = outs.get(Pricing);
-        let ask = serde_json::to_vec(&Ask {
+        let request = PriceRequest {
             item: order.item.clone(),
-        })
-        .map_err(|_| HandlerOutcome::drop())?;
-        let request = OutgoingMessage::new("prices.quote", ask.as_slice());
-        let answer = pricing
-            .request(request, Duration::from_secs(2))
+        };
+        let quote = pricing
+            .message(&request)
+            .request()
+            .response()
             .await
             .map_err(|err| {
-                tracing::warn!(order.id, %err, "no price, redelivering");
-                HandlerOutcome::retry()
+                tracing::warn!(order.id, %err, "no price");
+                match err {
+                    RequestError::Decode(_) => HandlerOutcome::drop(),
+                    _ => HandlerOutcome::retry(),
+                }
             })?;
-        let quote = serde_json::from_slice::<Quote>(answer.payload())
-            .map_err(|_| HandlerOutcome::drop())?;
         let priced = Priced {
             id: order.id,
             cents: quote.cents,
@@ -94,37 +97,19 @@ where
 }
 // --8<-- [end:request]
 
-/// The slot a quote leaves through, to the inbox each request names.
-#[derive(OutSlot)]
-#[publishes(Quote)]
-struct Answers;
-
-/// The price service: every item costs 2.50 here. The request names its inbox in the `reply-to`
-/// header, and the answer goes there.
+/// The price service: every item costs 2.50 here. `prices.unrouted` takes the response to a message
+/// that names no inbox.
 struct QuotePrice;
 
-impl<Entry> Handle<Ask, (), Outs<(Entry,)>> for QuotePrice
-where
-    Entry: OutEntry<Answers, Wire: Publisher>,
-{
-    async fn handle(
+impl Handle<PriceRequest, Quote> for QuotePrice {
+    fn handle(
         &self,
-        ask: &Ask,
-        outs: &Outs<(Entry,)>,
-        ctx: &mut Context<'_>,
-    ) -> Result<(), HandlerOutcome> {
-        let inbox = ctx
-            .headers()
-            .reply_to()
-            .map(str::to_owned)
-            .ok_or_else(HandlerOutcome::drop)?;
-        tracing::info!(item = %ask.item, "quoting");
-        outs.get(Answers)
-            .message(&Quote { cents: 250 })
-            .to(inbox)
-            .publish()
-            .await
-            .map_err(|_| HandlerOutcome::retry())
+        request: &PriceRequest,
+        _outs: &(),
+        _ctx: &mut Context<'_>,
+    ) -> impl Future<Output = Result<Quote, HandlerOutcome>> {
+        tracing::info!(item = %request.item, "quoting");
+        ready(Ok(Quote { cents: 250 }))
     }
 }
 
@@ -134,11 +119,16 @@ fn app() -> impl App {
         NatsBroker::new("nats://localhost:4222"),
         |b| {
             let placed = JetStreamSubject::new("orders.placed", "ORDERS").durable("pricer");
-            // The plain policy pairs into the Core publisher, which also serves requests.
+            let quotes = subscriber("prices.quote", QuotePrice)
+                .reply()
+                .to("prices.unrouted")
+                .build();
+            // The request policy pairs into a publisher that sends requests, and publishes too.
             b.include(subscriber(placed, Price).build())
-                .out(Pricing, Publish)
-                .include(subscriber("prices.quote", QuotePrice).build())
-                .out(Answers, Publish)
+                .out(Pricing, Request.timeout(Duration::from_secs(2)))
+                .include(quotes)
+                .out_reply(Publish)
+                .transform(ToRequester)
         },
     )
 }

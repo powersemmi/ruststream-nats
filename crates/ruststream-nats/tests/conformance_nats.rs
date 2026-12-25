@@ -39,12 +39,14 @@ use ruststream::conformance::helpers::unique_subject;
 use ruststream::conformance::in_process::{self, Refusal};
 use ruststream::conformance::lifecycle::Unsent;
 use ruststream::conformance::message_shape::{self, OptionCases};
-use ruststream::conformance::{capabilities, harness, lifecycle, retry, settlement};
+use ruststream::conformance::requests::{Requests, Responds, SendsRequests, SuiteNames};
+use ruststream::conformance::{capabilities, harness, lifecycle, requests, retry, settlement};
+use ruststream::runtime::{App, AppInfo, RustStream, ToRequester, subscriber};
 use ruststream::testing::Backlog;
 use ruststream::{Broker, Bytes, ConnectedBroker, HeaderMap, IncomingMessage, Name};
 use ruststream_nats::{
     ConnectedNatsBroker, CoreSubject, JetStreamOptions, JetStreamPublish, JetStreamSubject,
-    NatsBroker, NatsMessage, NatsPublish, NonZeroDuration, PARTITION_KEY_HEADER,
+    NatsBroker, NatsMessage, NatsPublish, NatsRequest, NonZeroDuration, PARTITION_KEY_HEADER,
 };
 
 use crate::live;
@@ -206,6 +208,76 @@ async fn reports_a_reachable_consumer_filter() {
 
     let _ = connected.jetstream().delete_stream(&stream).await;
     connected.shutdown().await.expect("shutdown failed");
+}
+
+#[allow(clippy::redundant_closure, clippy::redundant_closure_for_method_calls)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_process_passes_requester() {
+    capabilities::requester(
+        in_process,
+        |subject| CoreSubject::new(subject),
+        |connected| connected.publisher(NatsRequest),
+        |connected| connected.publisher(NatsPublish),
+    )
+    .await;
+}
+
+#[allow(clippy::redundant_closure, clippy::redundant_closure_for_method_calls)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passes_requester() {
+    let Some(url) = nats_url() else {
+        return;
+    };
+    capabilities::requester(
+        || NatsBroker::new(url.clone()),
+        |subject| CoreSubject::new(subject),
+        |connected| connected.publisher(NatsRequest),
+        |connected| connected.publisher(NatsPublish),
+    )
+    .await;
+}
+
+// Two handlers of one app, one sending requests and one responding, through the harness and then on the
+// server.
+/// The app the request suites drive: one handler sends requests, the other responds.
+// The suite hands the names over.
+#[allow(clippy::needless_pass_by_value)]
+fn requests_app(
+    url: &str,
+    names: SuiteNames,
+    requesting: SendsRequests,
+    responding: Responds,
+) -> impl App {
+    RustStream::new(AppInfo::new("requests", "0.0.0")).with_broker(NatsBroker::new(url), |b| {
+        b.include(subscriber(CoreSubject::new(names.orders()), requesting).build())
+            .out(Requests, NatsRequest)
+            .include(
+                subscriber(CoreSubject::new(names.requests()), responding)
+                    .reply()
+                    .to(names.unrouted().to_owned())
+                    .build(),
+            )
+            .out_reply(NatsPublish)
+            .transform(ToRequester)
+    })
+}
+
+#[test]
+fn in_process_responds_to_requests() {
+    requests::in_process::<NatsBroker, _, _>(|names, requesting, responding| {
+        requests_app(URL, names, requesting, responding)
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn responds_to_requests() {
+    let Some(url) = nats_url() else {
+        return;
+    };
+    requests::live::<NatsBroker, _, _>(|names, requesting, responding| {
+        requests_app(&url, names, requesting, responding)
+    })
+    .await;
 }
 
 #[allow(clippy::redundant_closure, clippy::redundant_closure_for_method_calls)]

@@ -21,25 +21,28 @@
 //! can leak its `RS_IT_*` stream on the target server. Names are unique per run, so leftovers are
 //! inert.
 
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use async_nats::jetstream::stream::Config as StreamConfig;
 use futures::{Stream, StreamExt};
-use ruststream::runtime::PublishExt;
+use ruststream::runtime::{PublishExt, RequestError};
 use ruststream::{
     AckError, Broker, BuildContext, ConnectedBroker, DescribeServer, Field, HeaderMap,
-    IncomingMessage, OutgoingMessage, Partitioned, RequestReply, RetryDeclaration, Settle,
-    Subscribe, Subscriber, SubscriptionSource, nonzero,
+    IncomingMessage, Partitioned, RetryDeclaration, Settle, Subscribe, Subscriber,
+    SubscriptionSource, nonzero,
 };
 use ruststream_nats::context::{JetStreamContext, keys};
 use ruststream_nats::{
     ConnectedNatsBroker, CoreSubject, CoreWildcard, JetStreamOptions, JetStreamPublish,
-    JetStreamSubject, NatsBroker, NatsError, NatsMessage, NatsPublish, PARTITION_KEY_HEADER,
+    JetStreamSubject, NatsBroker, NatsError, NatsMessage, NatsPublish, NatsRequest,
+    PARTITION_KEY_HEADER,
 };
 use tokio::time::timeout;
 
 use crate::live;
-use crate::raw::{raw, refusal, store, store_with};
+use crate::raw::{raw, refusal, request, store, store_with};
 
 const WAIT: Duration = Duration::from_secs(2);
 /// How long a drain waits for one more delivery before calling the stream quiet. Short, because
@@ -743,7 +746,7 @@ async fn a_request_carries_its_reply_inbox_as_the_reply_to_header() {
         .await
         .expect("subscribe failed");
     let publisher = connected.publisher(NatsPublish);
-    let requester = connected.publisher(NatsPublish);
+    let requester = connected.publisher(NatsRequest);
 
     let answer = async {
         let mut stream = std::pin::pin!(responder.stream());
@@ -760,10 +763,16 @@ async fn a_request_carries_its_reply_inbox_as_the_reply_to_header() {
             .await
             .expect("reply failed");
     };
-    let request = requester.request(OutgoingMessage::new(subject.as_str(), b"ping"), WAIT);
+    let ping = request(b"ping");
+    let request = requester
+        .message(&ping)
+        .to(&subject)
+        .timeout(WAIT)
+        .request()
+        .response();
 
     let (reply, ()) = futures::join!(request, answer);
-    assert_eq!(reply.expect("request failed").payload(), b"pong");
+    assert_eq!(reply.expect("request failed").bytes(), b"pong");
 
     drop(responder);
     connected.shutdown().await.expect("shutdown failed");
@@ -947,15 +956,16 @@ async fn a_request_nobody_answers_times_out() {
         .expect("subscribe failed");
 
     let err = connected
-        .publisher(NatsPublish)
-        .request(
-            OutgoingMessage::new(subject.as_str(), b"anyone there"),
-            Duration::from_millis(200),
-        )
+        .publisher(NatsRequest)
+        .message(&request(b"anyone there"))
+        .to(&subject)
+        .timeout(Duration::from_millis(200))
+        .request()
+        .response()
         .await
         .expect_err("an unanswered request must not resolve");
     assert!(
-        matches!(err, NatsError::RequestTimeout),
+        matches!(err, RequestError::TimedOut),
         "the wait must end as a timeout, got: {err}",
     );
 
@@ -1364,4 +1374,193 @@ async fn a_bare_name_opens_a_subscription_and_takes_a_retry_declaration() {
 
     drop(subscriber);
     connected.shutdown().await.expect("shutdown failed");
+}
+
+// The server refuses a request to a subject nobody reads at once, so the service does not wait
+// its time out. The in-process mode reports the same step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_nobody_reads_has_no_responders() {
+    let Some(connected) = connected_or_skip().await else {
+        return;
+    };
+    let err = connected
+        .publisher(NatsRequest)
+        .message(&request(b"anyone"))
+        .to(unique_subject("absent"))
+        .timeout(Duration::from_mins(1))
+        .request()
+        .response()
+        .await
+        .expect_err("nobody serves the subject");
+    assert!(matches!(err, RequestError::Failed(_)), "got {err}");
+    assert!(err.to_string().contains("no responders"), "got {err}");
+
+    connected.shutdown().await.expect("shutdown failed");
+}
+
+/// Sends `payload` to a responder of its own and hands back what waits for the response, the
+/// responder's subscription and the inbox the request named.
+macro_rules! send_heard {
+    ($connected:ident, $subject:expr, $timeout:expr) => {{
+        let subject = unique_subject($subject);
+        let mut responder = $connected
+            .subscribe_with(CoreSubject::new(subject.clone()))
+            .await
+            .expect("subscribe failed");
+        let pending = $connected
+            .publisher(NatsRequest)
+            .message(&request(b"ping"))
+            .to(&subject)
+            .timeout($timeout)
+            .request()
+            .await
+            .expect("sent");
+        let inbox = {
+            let mut stream = std::pin::pin!(responder.stream());
+            let heard = next_delivery(&mut stream, WAIT).await;
+            heard.headers().reply_to().expect("an inbox").to_owned()
+        };
+        (pending, responder, inbox)
+    }};
+}
+
+/// Whether the server holds a subscription to `subject`, as its monitoring port reports it.
+fn subscribed(subject: &str) -> bool {
+    let url = nats_url().expect("a live test");
+    let host = url
+        .trim_start_matches("nats://")
+        .rsplit_once(':')
+        .map_or("127.0.0.1", |(host, _)| host);
+    let mut monitor = TcpStream::connect((host, 8222)).expect("the monitoring port");
+    monitor
+        .write_all(b"GET /connz?subs=1&limit=1024 HTTP/1.0\r\n\r\n")
+        .expect("ask the server");
+    let mut report = String::new();
+    monitor.read_to_string(&mut report).expect("its report");
+    report.contains(&format!("\"{subject}\""))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_response_that_came_before_the_wait_is_kept() {
+    let Some(connected) = connected_or_skip().await else {
+        return;
+    };
+    let (pending, _responder, inbox) = send_heard!(connected, "early", Duration::from_millis(200));
+    connected
+        .publisher(NatsPublish)
+        .message(&raw(b"pong"))
+        .to(&inbox)
+        .publish()
+        .await
+        .expect("respond");
+    // Past the time the request was given: what is already here is still its response. The
+    // time is the subject here, so it has to pass.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let response = pending.response().await.expect("kept");
+    assert_eq!(response.bytes(), b"pong");
+    connected.shutdown().await.expect("shutdown failed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_a_pending_response_unsubscribes_its_inbox() {
+    let Some(connected) = connected_or_skip().await else {
+        return;
+    };
+    let (pending, _responder, inbox) = send_heard!(connected, "dropped", WAIT);
+    connected.client().flush().await.expect("flush");
+    assert!(subscribed(&inbox), "the request waits on {inbox}");
+
+    drop(pending);
+
+    // The client unsubscribes from a task of its own, so the server hears of it shortly after.
+    let gone = timeout(WAIT, async {
+        while subscribed(&inbox) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(gone.is_ok(), "the server still holds {inbox}");
+    connected.shutdown().await.expect("shutdown failed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_waiting_when_the_connection_goes_fails_with_closed() {
+    let Some(connected) = connected_or_skip().await else {
+        return;
+    };
+    let (pending, _responder, _inbox) = send_heard!(connected, "lost", Duration::from_mins(1));
+
+    connected.shutdown().await.expect("shutdown failed");
+
+    let err = timeout(WAIT, pending.response())
+        .await
+        .expect("a lost connection ends the wait")
+        .expect_err("no response came");
+    assert!(
+        matches!(err, RequestError::Failed(NatsError::Closed { .. })),
+        "got {err}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_time_of_a_request_counts_from_its_sending() {
+    let Some(connected) = connected_or_skip().await else {
+        return;
+    };
+    let (pending, _responder, _inbox) = send_heard!(connected, "late", Duration::from_millis(300));
+    // The time is the subject here, so it has to pass.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let waiting = Instant::now();
+    let err = pending.response().await.expect_err("time is up");
+
+    assert!(matches!(err, RequestError::TimedOut), "got {err}");
+    assert!(
+        waiting.elapsed() < Duration::from_millis(150),
+        "waited {:?} after the time was up",
+        waiting.elapsed()
+    );
+    connected.shutdown().await.expect("shutdown failed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_request_keeps_its_error() {
+    let Some(connected) = connected_or_skip().await else {
+        return;
+    };
+    let requester = connected.publisher(NatsRequest);
+    let subject = unique_subject("refused");
+    let mut headers = HeaderMap::new();
+    headers.insert("x-note", "two\nlines");
+
+    let err = requester
+        .message(&request(b"ping"))
+        .to(&subject)
+        .with_headers(headers)
+        .request()
+        .await
+        .expect_err("a header with a newline has no NATS form");
+    let RequestError::NotSent(err) = err else {
+        panic!("the request never left, got {err}");
+    };
+    assert!(
+        matches!(refusal(&err), NatsError::Publish(_)) && err.to_string().contains("x-note"),
+        "got {err}"
+    );
+
+    connected.shutdown().await.expect("shutdown failed");
+    let err = requester
+        .message(&request(b"ping"))
+        .to(&subject)
+        .request()
+        .await
+        .expect_err("the broker has shut down");
+    let RequestError::NotSent(err) = err else {
+        panic!("the request never left, got {err}");
+    };
+    assert!(
+        matches!(refusal(&err), NatsError::Closed { .. }),
+        "got {err}"
+    );
 }

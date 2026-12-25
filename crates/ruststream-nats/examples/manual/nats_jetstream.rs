@@ -7,7 +7,7 @@
 //! nats stream add CONFIRMATIONS --subjects 'confirmations' --defaults
 //! nats stream add ARCHIVE --subjects 'archive.orders' --defaults
 //! cargo test --example manual_nats_jetstream --features testing
-//! cargo run --example manual_nats_jetstream -- run
+//! cargo run --example manual_nats_jetstream --features testing -- run
 //! ```
 
 use std::future::{Future, ready};

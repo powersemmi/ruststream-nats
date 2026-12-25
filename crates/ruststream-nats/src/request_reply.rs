@@ -1,4 +1,4 @@
-//! [`RequestReply`] capability for the NATS publisher.
+//! The deprecated one-call round trip, for the services written before `NatsRequest`.
 
 // Without the `testing` feature a connection link has one variant; see `broker.rs`.
 #![cfg_attr(

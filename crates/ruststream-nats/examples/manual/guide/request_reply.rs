@@ -10,26 +10,44 @@
 use std::process::ExitCode;
 use std::time::Duration;
 
-use ruststream::OutgoingMessage;
+use ruststream::runtime::RequestError;
 use ruststream::runtime::cli::run_main;
 use ruststream::schemars::JsonSchema;
 use ruststream_nats::prelude::*;
 use serde::{Deserialize, Serialize};
 
 // --8<-- [start:responder]
-/// What the orders service asks the pricing service.
+/// What the orders service requests from the pricing service.
 #[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[schemars(crate = "ruststream::schemars")]
-struct Ask {
+struct PriceRequest {
     sku: String,
 }
 
-/// The pricing service's answer, sent to the inbox of the request.
+/// The pricing service's response, sent to the inbox of the request.
 #[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[schemars(crate = "ruststream::schemars")]
 struct Price {
     sku: String,
     cents: u64,
+}
+
+impl OutgoingDestination for PriceRequest {
+    type Form = FixedName;
+
+    const DESTINATION: &'static str = "prices.quote";
+}
+
+impl MessageHeaders for PriceRequest {
+    type Contract = NoHeaders;
+}
+
+impl MessageInfo for PriceRequest {
+    const NAME: &'static str = "PriceRequest";
+}
+
+impl MessageResponse for PriceRequest {
+    type Response = Price;
 }
 
 impl OutgoingDestination for Price {
@@ -44,7 +62,7 @@ impl MessageInfo for Price {
     const NAME: &'static str = "Price";
 }
 
-/// The catalogue the pricing service answers from.
+/// The catalogue the pricing service responds from.
 fn price_of(sku: &str) -> Option<u64> {
     match sku {
         "book" => Some(1250),
@@ -53,41 +71,41 @@ fn price_of(sku: &str) -> Option<u64> {
     }
 }
 
-struct Answers;
+struct Responses;
 
-impl OutSlot for Answers {
-    const NAME: &'static str = "Answers";
+impl OutSlot for Responses {
+    const NAME: &'static str = "Responses";
     type Destination = Reads;
 }
 
-impl PublishedThrough<Answers> for Price {}
+impl PublishedThrough<Responses> for Price {}
 
 struct Quote;
 
-impl<Sent> Handle<Ask, (), Outs<(Sent,)>> for Quote
+impl<Sent> Handle<PriceRequest, (), Outs<(Sent,)>> for Quote
 where
-    Sent: OutEntry<Answers, Wire: Publisher>,
+    Sent: OutEntry<Responses, Wire: Publisher>,
 {
     async fn handle(
         &self,
-        ask: &Ask,
+        request: &PriceRequest,
         outs: &Outs<(Sent,)>,
         ctx: &mut Context<'_>,
     ) -> Result<(), HandlerOutcome> {
         let Some(inbox) = ctx.headers().reply_to().map(str::to_owned) else {
-            tracing::warn!(ask.sku, "a question without an inbox dropped");
+            tracing::warn!(request.sku, "a request without an inbox dropped");
             return Err(HandlerOutcome::drop());
         };
-        let Some(cents) = price_of(&ask.sku) else {
-            tracing::info!(ask.sku, "no price for the item, no answer");
+        let Some(cents) = price_of(&request.sku) else {
+            tracing::info!(request.sku, "no price for the item, no response");
             return Err(HandlerOutcome::drop());
         };
         let price = Price {
-            sku: ask.sku.clone(),
+            sku: request.sku.clone(),
             cents,
         };
         if outs
-            .get(Answers)
+            .get(Responses)
             .message(&price)
             .to(inbox)
             .publish()
@@ -105,7 +123,7 @@ where
 /// How long the orders service waits for a price.
 const PRICING_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// How long an order waits before it asks for its price again.
+/// How long an order waits before it requests its price again.
 const RETRY_DELAY: Duration = Duration::from_secs(30);
 
 #[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -157,33 +175,39 @@ impl OutSlot for Pricing {
     type Destination = Reads;
 }
 
+impl PublishedThrough<Pricing> for PriceRequest {}
+
 struct PriceOrder;
 
-impl<Asks> Handle<Order, Priced, Outs<(Asks,)>> for PriceOrder
+impl<Requests> Handle<Order, Priced, Outs<(Requests,)>> for PriceOrder
 where
-    Asks: OutEntry<Pricing, Wire: RequestReply>,
+    Requests: OutEntry<Pricing, Wire: Requester>,
 {
     async fn handle(
         &self,
         order: &Order,
-        outs: &Outs<(Asks,)>,
+        outs: &Outs<(Requests,)>,
         _ctx: &mut Context<'_>,
     ) -> Result<Priced, HandlerOutcome> {
-        let Ok(ask) = serde_json::to_vec(&Ask {
+        let request = PriceRequest {
             sku: order.sku.clone(),
-        }) else {
-            return Err(HandlerOutcome::drop());
         };
-        let request = OutgoingMessage::new("prices.quote", ask.as_slice());
-        let reply = match outs.get(Pricing).request(request, PRICING_TIMEOUT).await {
-            Ok(reply) => reply,
+        let price = match outs
+            .get(Pricing)
+            .message(&request)
+            .request()
+            .response()
+            .await
+        {
+            Ok(price) => price,
+            Err(RequestError::Decode(err)) => {
+                tracing::warn!(order.id, %err, "the response is not a price");
+                return Err(HandlerOutcome::drop());
+            }
             Err(err) => {
-                tracing::warn!(order.id, %err, "no price, the order asks again later");
+                tracing::warn!(order.id, %err, "no price, the order sends its request again later");
                 return Err(HandlerOutcome::retry_after(RETRY_DELAY));
             }
-        };
-        let Ok(price) = serde_json::from_slice::<Price>(reply.payload()) else {
-            return Err(HandlerOutcome::drop());
         };
         tracing::info!(order.id, price.cents, "order priced");
         Ok(Priced {
@@ -206,7 +230,7 @@ fn app() -> impl App<State = ()> {
                 )
                 .build(),
             )
-            .out(Answers, Publish)
+            .out(Responses, Publish)
             .include(
                 subscriber(
                     JetStreamSubject::new("orders.placed", "ORDERS").durable("pricer"),
@@ -216,7 +240,7 @@ fn app() -> impl App<State = ()> {
                 .build(),
             )
             .out_reply(Publish)
-            .out(Pricing, Publish)
+            .out(Pricing, Request.timeout(PRICING_TIMEOUT))
         },
     )
 }
@@ -263,7 +287,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_item_without_a_price_is_asked_for_again_later() -> Result<(), Box<dyn Error>> {
+    async fn an_item_without_a_price_is_requested_again_later() -> Result<(), Box<dyn Error>> {
         let tb = TestApp::start(app()).await?;
 
         tb.broker::<NatsBroker>()
@@ -274,7 +298,7 @@ mod tests {
             .publish()
             .await?;
 
-        // The pricing service has no price and does not answer, so the request times out.
+        // The pricing service has no price and does not respond, so the request times out.
         tb.broker::<NatsBroker>()
             .subscriber("prices.quote")
             .assert_called_once()

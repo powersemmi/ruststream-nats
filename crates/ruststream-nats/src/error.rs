@@ -51,3 +51,10 @@ pub enum NatsError {
     #[error("invalid subscribe options: {0}")]
     InvalidOptions(String),
 }
+
+impl NatsError {
+    /// The server's report on a request whose subject nobody serves.
+    pub(crate) fn no_responders() -> Self {
+        Self::Publish("no responders".into())
+    }
+}

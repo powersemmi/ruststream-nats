@@ -32,17 +32,19 @@ use self::sealed::Sealed;
 
 mod sealed {
     /// Seals [`NatsPublishPolicy`](super::NatsPublishPolicy): pairing a NATS publisher is
-    /// synchronous and infallible for both of this crate's policies, and the synchronous
+    /// synchronous and infallible for all of this crate's policies, and the synchronous
     /// [`publisher`](crate::ConnectedNatsBroker::publisher) accessor depends on that.
     pub trait Sealed {}
 
     impl Sealed for super::NatsPublish {}
     impl Sealed for crate::jetstream::JetStreamPublish {}
+    impl Sealed for crate::requester::NatsRequest {}
+    impl Sealed for crate::requester::NatsTimedRequest {}
 }
 
 /// A publish policy that pairs with a connected NATS broker without I/O.
 ///
-/// Both NATS policies hold nothing but settings, so bringing one alive is a constructor
+/// The NATS policies hold nothing but settings, so bringing one alive is a constructor
 /// call rather than broker work. That is what lets
 /// [`ConnectedNatsBroker::publisher`](crate::ConnectedNatsBroker::publisher) be synchronous;
 /// [`PublishPolicy::pair`], the framework-side entry point, delegates here.
@@ -55,8 +57,7 @@ pub trait NatsPublishPolicy: PublishPolicy<ConnectedNatsBroker> + Sealed {
 /// The Core NATS publish policy: pure declaration, constructible anywhere.
 ///
 /// Core NATS publishing carries no per-publisher options (subject and headers travel with each
-/// message), so the policy is a unit marker. It pairs into [`NatsPublisher`], which also serves
-/// the [`RequestReply`](ruststream::RequestReply) capability, and it is the broker's
+/// message), so the policy is a unit marker. It pairs into [`NatsPublisher`], and it is the broker's
 /// [`DefaultPublish`](ruststream::DefaultPublish) policy, so a replying handler mounted without
 /// an explicit publisher replies through it.
 ///
@@ -110,7 +111,7 @@ impl PublishPolicy<ConnectedNatsBroker> for NatsPublish {
         ready(Ok(self.bind(connected)))
     }
 
-    /// Where a client reads the subject an answer goes to.
+    /// Where a client reads the subject a response goes to.
     ///
     /// A NATS request carries its inbox in a protocol field, which this crate surfaces as the
     /// `reply-to` header, so that is the runtime expression the document reports for a reply this
@@ -135,10 +136,7 @@ impl NatsPublishPolicy for NatsPublish {
 /// [`NatsError::Closed`] instead of silently succeeding against a dead connection, and hands the
 /// unsent message back with it.
 ///
-/// NATS correlates a reply with its request natively, so this publisher implements
-/// [`RequestReply`](ruststream::RequestReply): `request(msg, timeout)` publishes with a reply
-/// inbox and resolves with the reply, or with [`NatsError::RequestTimeout`] when nothing answers
-/// in time.
+/// A service that sends requests binds [`NatsRequest`](crate::NatsRequest) instead.
 ///
 /// # Examples
 ///

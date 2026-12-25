@@ -16,23 +16,18 @@
 
 use std::time::Duration;
 
-use async_nats::jetstream::consumer::Info as ConsumerInfo;
 use async_nats::jetstream::stream::Config as StreamConfig;
-use futures::{Stream, StreamExt};
 use ruststream::runtime::{PublishExt, RETRY_COUNT_HEADER};
 use ruststream::{ConnectedBroker, Subscriber};
+use ruststream_nats::ConnectedNatsBroker;
 use ruststream_nats::prelude::*;
-use ruststream_nats::{ConnectedNatsBroker, NatsError, NatsMessage};
 use serde::{Deserialize, Serialize};
-use tokio::time::timeout;
 
-use crate::live;
+use crate::fixtures::{connect_or_skip, consumer_info, next_delivery, until_consumer};
 use crate::raw::raw;
 
 /// How long a delivery that is expected may take to arrive.
 const WAIT: Duration = Duration::from_secs(10);
-/// The pause between two reads of the server's own state while waiting for it to settle.
-const POLL: Duration = Duration::from_millis(20);
 /// How long the handlers below ask for before the next attempt. Short, because the point is the
 /// count rather than the wait.
 const RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -91,14 +86,8 @@ struct Observer {
 impl Observer {
     /// `None` skips the test when there is no reachable server.
     async fn open() -> Option<Self> {
-        let url = live::url("NATS_TEST_URL")?;
-        match NatsBroker::new(url.as_str()).connect().await {
-            Ok(connected) => Some(Self { connected, url }),
-            Err(err) => {
-                live::unreachable(&url, &err);
-                None
-            }
-        }
+        let (url, connected) = connect_or_skip().await?;
+        Some(Self { connected, url })
     }
 
     /// A stream of `name` over `subject`, created from scratch so a leftover from an interrupted
@@ -130,39 +119,6 @@ impl Observer {
             .expect("publish failed");
     }
 
-    async fn consumer_info(&self, stream: &str, durable: &str) -> ConsumerInfo {
-        self.connected
-            .jetstream()
-            .get_stream(stream)
-            .await
-            .expect("get_stream failed")
-            .consumer_info(durable)
-            .await
-            .expect("consumer_info failed")
-    }
-
-    /// The server's view of the consumer once `ready` holds, or a failure naming what was waited
-    /// for.
-    async fn until_consumer(
-        &self,
-        stream: &str,
-        durable: &str,
-        what: &str,
-        ready: impl Fn(&ConsumerInfo) -> bool + Send + Sync,
-    ) -> ConsumerInfo {
-        timeout(WAIT, async {
-            loop {
-                let info = self.consumer_info(stream, durable).await;
-                if ready(&info) {
-                    return info;
-                }
-                tokio::time::sleep(POLL).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("the consumer never reported {what}"))
-    }
-
     async fn stream_messages(&self, stream: &str) -> u64 {
         self.connected
             .jetstream()
@@ -179,18 +135,6 @@ impl Observer {
     async fn shutdown(self) {
         self.connected.shutdown().await.expect("shutdown failed");
     }
-}
-
-/// The next delivery on `stream`, or a failure naming what was waited for.
-async fn next_delivery<S>(stream: &mut S, within: Duration) -> NatsMessage
-where
-    S: Stream<Item = Result<NatsMessage, NatsError>> + Unpin,
-{
-    timeout(within, stream.next())
-        .await
-        .expect("timed out waiting for a delivery")
-        .expect("the subscription stream ended")
-        .expect("the subscription reported an error")
 }
 
 // A consumer holds the delivery itself, so the cap counts what the server delivered and nothing
@@ -233,11 +177,15 @@ async fn a_capped_consumer_sends_its_spent_delivery_to_the_dead_letter_subject()
 
     // The server's own counter is what the cap was read from: two deliveries, which is the cap,
     // and no third.
-    let info = observer
-        .until_consumer(JS_STREAM, JS_DURABLE, "the delivery it settled", |info| {
-            info.num_ack_pending == 0
-        })
-        .await;
+    let info = until_consumer(
+        &observer.connected,
+        JS_STREAM,
+        JS_DURABLE,
+        "the delivery it settled",
+        WAIT,
+        |info| info.num_ack_pending == 0,
+    )
+    .await;
     assert_eq!(
         info.delivered.consumer_sequence, 2,
         "the consumer delivered the message exactly as many times as the cap allows",
@@ -274,14 +222,15 @@ async fn a_capped_consumer_with_no_destination_terminates_its_spent_delivery() {
 
     observer.publish_order(TERM_SUBJECT, &Order { id: 9 }).await;
 
-    let settled = observer
-        .until_consumer(
-            TERM_STREAM,
-            TERM_DURABLE,
-            "the delivery it terminated",
-            |info| info.ack_floor.stream_sequence == 1,
-        )
-        .await;
+    let settled = until_consumer(
+        &observer.connected,
+        TERM_STREAM,
+        TERM_DURABLE,
+        "the delivery it terminated",
+        WAIT,
+        |info| info.ack_floor.stream_sequence == 1,
+    )
+    .await;
     assert_eq!(
         settled.delivered.consumer_sequence, 2,
         "the consumer stopped at the cap rather than circling",
@@ -295,7 +244,7 @@ async fn a_capped_consumer_with_no_destination_terminates_its_spent_delivery() {
     // Long enough for two more of the delays the handler keeps asking for: the count must not
     // have moved.
     tokio::time::sleep(RETRY_DELAY * 3).await;
-    let later = observer.consumer_info(TERM_STREAM, TERM_DURABLE).await;
+    let later = consumer_info(&observer.connected, TERM_STREAM, TERM_DURABLE).await;
     assert_eq!(
         later.delivered.consumer_sequence, 2,
         "a spent delivery stays spent",

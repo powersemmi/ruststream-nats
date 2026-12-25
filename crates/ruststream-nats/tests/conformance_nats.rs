@@ -111,20 +111,7 @@ async fn consumer_passes_lifecycle() {
     let Some(url) = nats_url() else {
         return;
     };
-    let stream = format!("RS_CONF_LIFECYCLE_{}", std::process::id());
-    let connected = NatsBroker::new(url.clone())
-        .connect()
-        .await
-        .expect("connect failed");
-    connected
-        .jetstream()
-        .create_stream(StreamConfig {
-            name: stream.clone(),
-            subjects: vec!["conformance.lifecycle.>".to_owned()],
-            ..Default::default()
-        })
-        .await
-        .expect("create_stream failed");
+    let (admin, stream) = create_stream(&url, "LIFECYCLE", "conformance.lifecycle.>").await;
 
     harness::lifecycle(
         move || NatsBroker::new(url.clone()),
@@ -133,8 +120,7 @@ async fn consumer_passes_lifecycle() {
     )
     .await;
 
-    let _ = connected.jetstream().delete_stream(&stream).await;
-    connected.shutdown().await.expect("shutdown failed");
+    delete_stream(admin, &stream).await;
 }
 
 // A descriptor that addresses its own retry copies promises that a publish to the address it
@@ -184,20 +170,7 @@ async fn reports_a_reachable_consumer_filter() {
     };
     // The consumer reads a stream, so the stream has to exist before the suite opens one. It
     // captures the whole prefix the suite draws its unique subject from.
-    let stream = format!("RS_CONF_REDELIVERY_{}", std::process::id());
-    let connected = NatsBroker::new(url.clone())
-        .connect()
-        .await
-        .expect("connect failed");
-    connected
-        .jetstream()
-        .create_stream(StreamConfig {
-            name: stream.clone(),
-            subjects: vec!["conformance.redelivery.>".to_owned()],
-            ..Default::default()
-        })
-        .await
-        .expect("create_stream failed");
+    let (admin, stream) = create_stream(&url, "REDELIVERY", "conformance.redelivery.>").await;
 
     harness::redelivery_address(
         || NatsBroker::new(url.clone()),
@@ -206,8 +179,7 @@ async fn reports_a_reachable_consumer_filter() {
     )
     .await;
 
-    let _ = connected.jetstream().delete_stream(&stream).await;
-    connected.shutdown().await.expect("shutdown failed");
+    delete_stream(admin, &stream).await;
 }
 
 #[allow(clippy::redundant_closure, clippy::redundant_closure_for_method_calls)]

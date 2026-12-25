@@ -64,7 +64,8 @@ mod tests {
 
     use super::{Order, Shipment, app, live, service};
 
-    /// The body both modes run: the shipment is published, and the shutdown drains cleanly.
+    /// The body both modes run: the harness records the shipment the order is answered with, and
+    /// the shutdown returns without an error.
     async fn ships_then_shuts_down(tb: TestApp<()>) -> Result<(), Box<dyn Error>> {
         tb.broker::<NatsBroker>()
             .message(&Order { id: 7 })

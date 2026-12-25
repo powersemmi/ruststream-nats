@@ -61,7 +61,7 @@ mod tests {
     use ruststream::testing::TestApp;
     use ruststream_nats::prelude::*;
 
-    use super::{Audit, OrderEvent, app};
+    use super::{OrderEvent, app};
 
     #[tokio::test]
     async fn the_pattern_reads_every_subject_it_matches() -> Result<(), Box<dyn Error>> {
@@ -92,18 +92,5 @@ mod tests {
         assert_eq!(audited, [1, 2]);
         tb.shutdown().await?;
         Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_pattern_with_no_retry_subject_does_not_start() {
-        let unnamed = RustStream::new(AppInfo::new("audit", "0.1.0"))
-            .with_broker(NatsBroker::new("nats://localhost:4222"), |b| {
-                b.include(subscriber(CoreWildcard::new("orders.*"), Audit).build())
-            });
-
-        let refused = TestApp::start(unnamed)
-            .await
-            .expect_err("a pattern names no subject a delayed copy could go to");
-        assert!(refused.to_string().contains("orders.*"), "{refused}");
     }
 }

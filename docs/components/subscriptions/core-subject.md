@@ -23,6 +23,7 @@ A stream that keeps messages for a consumer is [`JetStreamSubject`](./jetstream-
 ## Example
 
 A payment the bank has not cleared yet comes back to `payments.captured` after 30 seconds.
+On its fifth delivery it goes to `dead.payments` instead.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

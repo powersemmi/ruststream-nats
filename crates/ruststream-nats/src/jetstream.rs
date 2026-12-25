@@ -82,6 +82,7 @@ pub(crate) const EXPECTED_STREAM: &str = "Nats-Expected-Stream";
 /// # #[cfg(all(feature = "testing"))]
 /// # mod demo {
 /// use std::error::Error;
+/// use std::time::Duration;
 ///
 /// use ruststream::testing::TestApp;
 /// use ruststream_nats::prelude::*;
@@ -113,7 +114,9 @@ pub(crate) const EXPECTED_STREAM: &str = "Nats-Expected-Stream";
 ///         .publish()
 ///         .await;
 ///     if sent.is_err() {
-///         return HandlerOutcome::retry();
+///         // The order came over Core NATS, so it waits in the service's memory: a process
+///         // that exits before the delay is over loses it.
+///         return HandlerOutcome::retry_after(Duration::from_secs(5));
 ///     }
 ///     HandlerOutcome::ack()
 /// }
@@ -520,6 +523,7 @@ const _: () = assert!(size_of::<JetStreamLink>() == size_of::<(Arc<NatsConnectio
 /// ```
 /// # mod demo {
 /// use std::io;
+/// use std::time::Duration;
 ///
 /// use ruststream::runtime::PublishExt;
 /// use ruststream_nats::prelude::*;
@@ -570,7 +574,7 @@ const _: () = assert!(size_of::<JetStreamLink>() == size_of::<(Arc<NatsConnectio
 ///         .await
 ///         .is_err()
 ///     {
-///         return HandlerOutcome::retry();
+///         return HandlerOutcome::retry_after(Duration::from_secs(5));
 ///     }
 ///     HandlerOutcome::ack()
 /// }

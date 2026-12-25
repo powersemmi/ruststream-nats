@@ -42,8 +42,8 @@ subscription outside the group still gets its own copy. The group is identified 
 so members subscribed to different subjects under one name form one group.
 
 A request is a publish that names a reply subject, an inbox the requester subscribed to first. The
-responder publishes the answer there. A request that no subscription matches gets an immediate "no
-responders" answer, so the requester does not wait for its timeout.
+responder publishes the response there. A request that no subscription matches gets an immediate "no
+responders" response, so the requester does not wait for its timeout.
 
 A message carries headers since NATS 2.2. A header name is printable ASCII without a colon, and a
 value is a single line. The server refuses a message over its payload limit, 1 MiB by default.

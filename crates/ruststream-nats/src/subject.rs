@@ -192,7 +192,7 @@ mod sealed {
 ///     HandlerOutcome::retry_after(Duration::from_secs(30))
 /// }
 ///
-/// #[subscriber(CoreWildcard::new("payments.*"))]
+/// #[subscriber(CoreWildcard::new("audit.*"))]
 /// async fn audit(payment: &Payment) -> HandlerOutcome {
 ///     tracing::warn!(payment.id, "audit pending");
 ///     HandlerOutcome::retry_after(Duration::from_secs(30))
@@ -212,17 +212,19 @@ mod sealed {
 ///             // One subject is its own destination.
 ///             b.include(reconcile)
 ///                 .max_attempts(nonzero!(5u32))
-///                 .dead_letter("payments.dead")
+///                 // No subject read here matches a dead letter, or it would come back;
+///                 // a stream over `dead.*` keeps it, see the retries guide.
+///                 .dead_letter("dead.payments")
 ///                 // A pattern is not, so the mount site names where a copy lands.
 ///                 .include(audit)
 ///                 .max_attempts(nonzero!(5u32))
-///                 .dead_letter("dead.payments")
+///                 .dead_letter("dead.audit")
 ///                 .out_retry(Publish)
-///                 .to("payments.settled")
+///                 .to("audit.payments")
 ///                 // The server holds the message, so nothing is published at all.
 ///                 .include(store)
 ///                 .max_attempts(nonzero!(5u32))
-///                 .dead_letter("payments.dead")
+///                 .dead_letter("dead.stored")
 ///         },
 ///     )
 /// }
@@ -412,9 +414,10 @@ impl Sealed for CoreSubject {
 ///         NatsBroker::new("nats://localhost:4222"),
 ///         |b| {
 ///             // A pattern is no destination, so the mount site names where a delayed copy goes.
+///             // A stream over `dead.*` keeps a dead letter, see the retries guide.
 ///             b.include(audit)
 ///                 .max_attempts(nonzero!(5u32))
-///                 .dead_letter("orders.dead")
+///                 .dead_letter("dead.orders")
 ///                 .out_retry(Publish)
 ///                 .to("orders.audit")
 ///         },

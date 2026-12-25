@@ -15,7 +15,7 @@ This crate fills in what only NATS knows.
 The [server](./server.md) is the host and port of each configured address.
 A receive [operation](./operations.md) reports its queue group in the specification's `nats` binding, version `0.1.0`.
 A [channel](./channels.md) read by a JetStream consumer, or written by a publisher that requires a stream, reports those settings under `x-ruststream-jetstream`.
-A [reply](./replies.md) answered on the request's inbox reports the header its address travels in.
+A [reply](./replies.md) sent to the request's inbox reports the header its address travels in.
 
 The specification's `nats` binding has one field, the queue group, and JetStream has no binding of its own.
 So the JetStream settings travel under an extension key, which carries no `bindingVersion`.

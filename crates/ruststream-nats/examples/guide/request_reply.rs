@@ -3,9 +3,11 @@
 //! request's inbox.
 //!
 //! ```text
-//! docker compose up -d
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! nats() { docker run --rm --network container:ruststream-nats natsio/nats-box nats "$@"; }
 //! nats stream add ORDERS --subjects 'orders.placed' --defaults
-//! cargo run --example guide_request_reply --features testing -- run
+//! nats stream add DEAD --subjects 'dead.*' --defaults
+//! cargo run --example guide_request_reply --features testing,ruststream/logging -- run
 //! nats pub orders.placed '{"id":1,"sku":"book"}'
 //! ```
 
@@ -61,8 +63,10 @@ async fn quote(
         sku: request.sku.clone(),
         cents,
     };
-    if responses.message(&price).to(inbox).publish().await.is_err() {
-        return HandlerOutcome::retry();
+    if let Err(err) = responses.message(&price).to(inbox).publish().await {
+        // Core NATS redelivers nothing, and the requester's timeout ends its wait.
+        tracing::error!(request.sku, %err, "the response is lost");
+        return HandlerOutcome::drop();
     }
     HandlerOutcome::ack()
 }
@@ -132,6 +136,10 @@ fn app() -> impl App<State = ()> {
             b.include(quote)
                 .out(Responses, Publish)
                 .include(price_order)
+                // An order still not priced on its fifth delivery is set aside for a person; a
+                // stream over `dead.*` keeps it, see the retries guide.
+                .max_attempts(nonzero!(5u32))
+                .dead_letter("dead.orders")
                 .out_reply(Publish)
                 .out(Pricing, Request.timeout(PRICING_TIMEOUT))
         },
@@ -146,7 +154,7 @@ mod tests {
     use ruststream::testing::TestApp;
     use ruststream_nats::prelude::*;
 
-    use super::{Order, Priced, RETRY_DELAY, app};
+    use super::{Order, PriceRequest, Priced, RETRY_DELAY, app};
 
     #[tokio::test(start_paused = true)]
     async fn an_order_is_priced_by_the_pricing_service() -> Result<(), Box<dyn Error>> {
@@ -199,6 +207,50 @@ mod tests {
         tb.broker::<NatsBroker>()
             .published::<Priced>("orders.priced")
             .assert_not_called();
+        tb.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_response_the_client_refuses_drops_the_request() -> Result<(), Box<dyn Error>> {
+        let tb = TestApp::start(app()).await?;
+        let mut request = HeaderMap::new();
+        request.insert("reply-to", "no such inbox");
+        tb.broker::<NatsBroker>()
+            .message(&PriceRequest {
+                sku: "book".to_owned(),
+            })
+            .with_headers(request)
+            .publish()
+            .await?;
+
+        tb.broker::<NatsBroker>()
+            .subscriber("prices.quote")
+            .assert_called_once()
+            .settled(HandlerOutcome::drop());
+        tb.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_order_that_is_never_priced_is_dead_lettered() -> Result<(), Box<dyn Error>> {
+        let tb = TestApp::start(app()).await?;
+        let order = Order {
+            id: 3,
+            sku: "kite".to_owned(),
+        };
+        tb.broker::<NatsBroker>().message(&order).publish().await?;
+        for _ in 0..4 {
+            tb.advance(RETRY_DELAY).await?;
+        }
+
+        tb.broker::<NatsBroker>()
+            .subscriber("orders.placed")
+            .assert_called(5);
+        tb.broker::<NatsBroker>()
+            .published::<Order>("dead.orders")
+            .assert_called_once()
+            .with(&order);
         tb.shutdown().await?;
         Ok(())
     }

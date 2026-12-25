@@ -3,18 +3,22 @@
 //! context and states the expectation on the slot it declared in the injections arena.
 //!
 //! ```text
-//! nats stream add STOCK --subjects 'stock.*' --defaults
 //! cargo test --example manual_nats_publishing_expectations --features testing
-//! cargo run --example manual_nats_publishing_expectations -- run
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! nats() { docker run --rm --network container:ruststream-nats natsio/nats-box nats "$@"; }
+//! nats stream add STOCK --subjects 'stock.*' --defaults
+//! nats stream add DEAD --subjects 'dead.*' --defaults
+//! cargo run --example manual_nats_publishing_expectations --features testing,ruststream/logging -- run
 //! ```
 
 use std::error::Error;
+use std::iter::successors;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use async_nats::jetstream::context::{PublishError as StreamPublishError, PublishErrorKind};
 use ruststream::runtime::cli::run_main;
 use ruststream::schemars::JsonSchema;
-use ruststream_nats::NatsError;
 use ruststream_nats::context::{JetStreamContext, keys};
 use ruststream_nats::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -45,19 +49,19 @@ struct Confirmations;
 /// How long a customer may cancel a reservation.
 const CANCEL_WINDOW: Duration = Duration::from_secs(600);
 
-/// Whether the stream refused the publish, rather than the publish failing on its way there.
-fn refused_by_stream(err: &(dyn Error + 'static)) -> bool {
-    let mut cause = Some(err);
-    while let Some(err) = cause {
-        if let Some(NatsError::JetStream(_)) = err.downcast_ref::<NatsError>() {
-            return true;
-        }
-        cause = err.source();
-    }
-    false
-}
+/// How long a confirmation that was not sent waits before it is tried again.
+const RETRY_DELAY: Duration = Duration::from_secs(30);
 
 // --8<-- [start:handler]
+/// Whether the stream refused the publish because the subject moved on, rather than the publish
+/// failing for a reason another attempt may not meet.
+fn subject_moved(err: &(dyn Error + 'static)) -> bool {
+    successors(Some(err), |err| (*err).source()).any(|err| {
+        err.downcast_ref::<StreamPublishError>()
+            .is_some_and(|refusal| refusal.kind() == PublishErrorKind::WrongLastSequence)
+    })
+}
+
 /// Confirms a reservation once its window has passed. The confirmation expects the item's
 /// subject to be still at the reservation's sequence, so a cancellation written in the window
 /// makes the stream refuse it.
@@ -94,13 +98,13 @@ where
             .await;
         match sent {
             Ok(()) => Ok(()),
-            Err(err) if refused_by_stream(&err) => {
+            Err(err) if subject_moved(&err) => {
                 tracing::info!(event.order_id, %err, "the item changed during the window");
                 Err(HandlerOutcome::drop())
             }
             Err(err) => {
-                tracing::warn!(event.order_id, %err, "confirmation not sent, redelivering");
-                Err(HandlerOutcome::retry())
+                tracing::warn!(event.order_id, %err, "confirmation not sent, trying again later");
+                Err(HandlerOutcome::retry_after(RETRY_DELAY))
             }
         }
     }
@@ -112,10 +116,16 @@ fn app() -> impl App {
         NatsBroker::new("nats://localhost:4222"),
         |b| {
             let stock = JetStreamSubject::new("stock.*", "STOCK").durable("confirmer");
-            b.include(subscriber(stock, Confirm).build()).out(
-                Confirmations,
-                JetStreamPublish::default().expect_stream("STOCK"),
-            )
+            // Five deliveries of one reservation, the one that waits out the window included; a
+            // confirmation still not sent is set aside, off the subjects of the stream. A stream over
+            // `dead.*` keeps it, see the retries guide.
+            b.include(subscriber(stock, Confirm).build())
+                .max_attempts(nonzero!(5u32))
+                .dead_letter("dead.stock")
+                .out(
+                    Confirmations,
+                    JetStreamPublish::default().expect_stream("STOCK"),
+                )
         },
     )
 }
@@ -131,7 +141,7 @@ mod tests {
     use ruststream::testing::TestApp;
     use ruststream_nats::prelude::*;
 
-    use super::{CANCEL_WINDOW, Change, Confirmations, StockEvent, app};
+    use super::{CANCEL_WINDOW, Change, Confirmations, RETRY_DELAY, StockEvent, app};
 
     fn event(change: Change) -> StockEvent {
         StockEvent {
@@ -198,6 +208,36 @@ mod tests {
             .subscriber("stock.*")
             .assert_called(3)
             .settled(HandlerOutcome::drop());
+        tb.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_confirmation_no_stream_takes_is_dead_lettered() -> Result<(), Box<dyn Error>> {
+        let tb = TestApp::start(app()).await?;
+        // The item names a subject `stock.*` does not cover, so every confirmation is refused.
+        let reserved = StockEvent {
+            item: "lamp.old".to_owned(),
+            ..event(Change::Reserved)
+        };
+        tb.broker::<NatsBroker>()
+            .message(&reserved)
+            .to("stock.lamp")
+            .publish()
+            .await?;
+
+        tb.advance(CANCEL_WINDOW).await?;
+        for _ in 0..3 {
+            tb.advance(RETRY_DELAY).await?;
+        }
+
+        tb.broker::<NatsBroker>()
+            .subscriber("stock.*")
+            .assert_called(5);
+        tb.broker::<NatsBroker>()
+            .published::<StockEvent>("dead.stock")
+            .assert_called_once()
+            .with(&reserved);
         tb.shutdown().await?;
         Ok(())
     }

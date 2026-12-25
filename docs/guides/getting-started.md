@@ -130,7 +130,7 @@ Here is where each part goes in RustStream:
 | `client.queue_subscribe` | [`CoreSubject::queue_group`](../components/subscriptions/queue-group.md) ([Subjects, wildcards and queue groups](subjects-and-queue-groups.md)) |
 | `serde_json::from_slice(&message.payload)` | the handler's parameter type, decoded by the codec |
 | `client.publish` | a reply or an `Out` parameter, sent through the [`Publish`](../components/publishing/index.md) policy |
-| `client.request` | [`request`](../components/request-reply/index.md) on an `Out<impl RequestReply, _>` slot ([Request-reply](request-reply.md)) |
+| `client.request` | [`.message(..).request()`](../components/request-reply/index.md) on an `Out<impl Requester, _>` slot ([Request-reply](request-reply.md)) |
 | `create_consumer` on a stream and a `messages()` loop | [`JetStreamSubject`](../components/subscriptions/jetstream-subject.md) ([Streams and consumers](streams-and-consumers.md)) |
 | `message.ack()`, `AckKind::Nak`, `AckKind::Term` | the handler's outcome: `ack`, `retry`, `retry_after`, `drop` ([Acknowledgement and delivery guarantees](acknowledgement.md)) |
 | `jetstream.publish` and its acknowledgement | [`JetStreamPublish`](../components/publishing/jetstream-publish/index.md) ([Publishing to streams](publishing-to-streams.md)) |

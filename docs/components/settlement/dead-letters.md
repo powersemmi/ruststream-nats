@@ -18,6 +18,8 @@ NATS has no dead-letter mechanism of its own, so the same path serves both model
 The copy carries [`RETRY_COUNT_HEADER`](api:ruststream::runtime::RETRY_COUNT_HEADER): on a Core subject it says how many deliveries the message had; on a JetStream consumer the server counted them, and the header reads 1.
 A cap without a dead-letter subject terminates the spent JetStream delivery, and ends the Core one.
 The dead-letter subject is an ordinary subject: a subscription of this service or of another one reads it.
+NATS keeps a message on it only where a stream stores the subject or a subscription reads it at that moment; without either the dead letter is gone.
+The [retries guide](../../guides/retries.md) keeps them in a stream over `dead.*`.
 It stays outside every pattern a subscription of the service reads, or the spent message arrives back at a handler.
 
 ## Example

@@ -2,11 +2,13 @@
 //! delivery left unsettled for longer is delivered again, and that delivery counts as an attempt.
 //!
 //! ```text
-//! nats stream add BILLING_REQUESTS --subjects 'billing.requested' --defaults
 //! cargo test --example nats_settlement_ack_wait --features testing
+//! docker compose -f docker-compose.test.yml up -d --wait
 //! NATS_TEST_URL=nats://127.0.0.1:4222 RUSTSTREAM_REQUIRE_LIVE=1 \
 //!     cargo test --example nats_settlement_ack_wait --features testing
-//! cargo run --example nats_settlement_ack_wait -- run
+//! nats() { docker run --rm --network container:ruststream-nats natsio/nats-box nats "$@"; }
+//! nats stream add BILLING_REQUESTS --subjects 'billing.requested' --defaults
+//! cargo run --example nats_settlement_ack_wait --features testing,ruststream/logging -- run
 //! ```
 
 // A plain build compiles the service; the tests that use it exist only in the test build.

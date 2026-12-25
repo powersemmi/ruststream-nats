@@ -18,7 +18,7 @@ The message is not sent without it, because a header that silently disappears ch
 A message type declares its headers in its typed header contract, `#[outgoing(headers = ..)]`, and a publish of that type that does not set them does not compile.
 Headers count toward the server's payload limit together with the payload.
 A delivery's headers are read with `ctx.headers()` or the [`Headers<T>`](api:ruststream::runtime::Headers) extractor.
-A Core delivery that is a request carries its inbox as the `reply-to` header, which a [responder](../request-reply/responders.md) answers on.
+A Core delivery that is a request carries its inbox as the `reply-to` header, which a [responder](../request-reply/responders.md) responds on.
 The `Nats-` headers of [JetStream](./jetstream-publish/index.md) are written by the policy and the publish steps.
 
 ## Example

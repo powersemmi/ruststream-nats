@@ -3,9 +3,10 @@
 //! dashboard that follows the captures over Core NATS.
 //!
 //! ```text
-//! docker compose up -d
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! nats() { docker run --rm --network container:ruststream-nats natsio/nats-box nats "$@"; }
 //! nats stream add PAYMENTS --subjects 'payments.authorized' --defaults
-//! cargo run --example guide_acknowledgement --features testing -- run
+//! cargo run --example guide_acknowledgement --features testing,ruststream/logging -- run
 //! nats pub payments.authorized '{"id":1,"card":"4242","amount_cents":1250}'
 //! ```
 

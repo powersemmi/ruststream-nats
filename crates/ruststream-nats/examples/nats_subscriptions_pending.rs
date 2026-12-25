@@ -3,9 +3,11 @@
 //!
 //! ```text
 //! cargo test --example nats_subscriptions_pending --features testing
+//! docker compose -f docker-compose.test.yml up -d --wait
 //! NATS_TEST_URL=nats://127.0.0.1:4222 cargo test --example nats_subscriptions_pending --features testing
+//! nats() { docker run --rm --network container:ruststream-nats natsio/nats-box nats "$@"; }
 //! nats stream add REPORTS --subjects 'reports.*' --defaults
-//! cargo run --example nats_subscriptions_pending --features testing -- run
+//! cargo run --example nats_subscriptions_pending --features testing,ruststream/logging -- run
 //! ```
 
 use std::time::Duration;

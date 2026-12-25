@@ -19,7 +19,8 @@ With the `asyncapi` feature the generated document reports the expected stream o
 
 ## Example
 
-Every shipment must be stored by `SHIPMENTS`; a region whose subject that stream does not store is refused, and the order is dropped.
+Every shipment must be stored by `SHIPMENTS`; a region whose subject that stream does not store is refused.
+The order is tried again after a pause, and after three deliveries it goes to `dead.shipments`.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

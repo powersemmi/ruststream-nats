@@ -6,11 +6,13 @@
 //! startup hook seeds the first order and reads the acknowledgement the stream returned.
 //!
 //! ```text
+//! cargo test --example nats_jetstream --features testing
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! nats() { docker run --rm --network container:ruststream-nats natsio/nats-box nats "$@"; }
 //! nats stream add ORDERS --subjects 'orders.*' --defaults
 //! nats stream add CONFIRMATIONS --subjects 'confirmations' --defaults
 //! nats stream add ARCHIVE --subjects 'archive.orders' --defaults
-//! cargo test --example nats_jetstream --features testing
-//! cargo run --example nats_jetstream --features testing -- run
+//! cargo run --example nats_jetstream --features testing,ruststream/logging -- run
 //! ```
 
 use std::io;

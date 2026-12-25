@@ -23,6 +23,7 @@ nats stream add ORDERS --subjects 'orders.placed' --defaults
 nats stream add CONFIRMATIONS --subjects 'confirmations.orders' --defaults
 nats stream add ARCHIVE --subjects 'archive.orders' --defaults
 nats stream add ACCOUNTS --subjects 'accounts.*' --defaults
+nats stream add DEAD --subjects 'dead.*' --defaults
 ```
 
 ## A reply into a stream
@@ -46,7 +47,8 @@ nats stream add ACCOUNTS --subjects 'accounts.*' --defaults
 The app below sends that reply through `JetStreamPublish::default().expect_stream("CONFIRMATIONS")`.
 [`expect_stream`](../components/publishing/jetstream-publish/expect-stream.md) names the stream that must store the subject, and a publish that another stream would take is refused.
 The order is acknowledged only after the stream has stored its confirmation.
-A refused confirmation fails the delivery, and the order comes back.
+A refused confirmation does not bring the order back: the runtime logs the failure and acknowledges the order.
+Where the confirmation must not be lost, publish it from the handler through an `Out` slot, as `change_email` below does with its event: the handler sees the error and decides what happens to the delivery.
 
 The reply's subject is outside the `ORDERS` subjects.
 A reply stored in the stream a handler reads would reach that handler again.
@@ -99,6 +101,8 @@ The history of account 42 is the stream's subject `accounts.42`.
 A client changes the account's e-mail from the version it last read: the stream sequence of the account's last event.
 [`expect_last_subject_sequence`](../components/publishing/jetstream-publish/expectations.md) makes the stream store the event only if the subject's last message is still at that sequence.
 Two clients that read the same version cannot both write: the second write is refused, and `change_email` drops it.
+A change that fails for another reason is tried again after 30 seconds, and on its fifth delivery it goes to `dead.change-email`, where the `DEAD` stream keeps it.
+The command arrives over Core NATS, so it waits in the service's memory, and a process that exits before the delay is over loses it.
 `expect_last_sequence` checks the whole stream instead of one subject, and `expect_last_message_id` checks the stream's last message id.
 
 ## The app
@@ -119,7 +123,8 @@ Two clients that read the same version cannot both write: the second write is re
 </Tabs>
 
 Each JetStream publish waits for the stream's acknowledgement.
-Outside a delivery, a startup hook takes the policy and [`publish_ack`](../components/publishing/jetstream-publish/publish-ack.md) returns that acknowledgement: the stream, the sequence, and whether the duplicate window had seen the message.
+The [`status`](../components/publishing/jetstream-publish/publish-ack.md) step hands that acknowledgement to a closure: the stream, the sequence, and whether the duplicate window had seen the message.
+Outside a delivery, a startup hook takes the policy and publishes the same way.
 A Core NATS publish is the right choice where losing a message is acceptable, such as the dashboard of [Acknowledgement and delivery guarantees](acknowledgement.md).
 
 The tests in the example file run the app in process: the in-process stream checks message ids and expectations as a server does.

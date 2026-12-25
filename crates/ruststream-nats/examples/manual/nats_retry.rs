@@ -3,9 +3,11 @@
 //! chain.
 //!
 //! ```text
-//! nats stream add PAYMENTS --subjects 'payments.stored' --defaults
 //! cargo test --example manual_nats_retry --features testing
-//! cargo run --example manual_nats_retry -- run
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! nats() { docker run --rm --network container:ruststream-nats natsio/nats-box nats "$@"; }
+//! nats stream add PAYMENTS --subjects 'payments.stored' --defaults
+//! cargo run --example manual_nats_retry --features testing,ruststream/logging -- run
 //! nats pub payments.settled '{"id":1,"settled":false}'
 //! ```
 
@@ -53,8 +55,9 @@ impl Handle<Payment> for Reconcile {
 // --8<-- [end:retry_after]
 
 // --8<-- [start:dead_letter]
-/// The dead-letter subject is read by an ordinary subscription. The retry-count header says how
-/// many deliveries the payment had before it was carried here.
+/// The dead-letter subject is read by an ordinary subscription. The retry-count header counts the
+/// copies the framework published of the payment, the one that brought it here included: the server
+/// does not report its own redeliveries in it.
 struct OnDeadLetter;
 
 impl Handle<Payment> for OnDeadLetter {
@@ -64,8 +67,8 @@ impl Handle<Payment> for OnDeadLetter {
         _outs: &(),
         ctx: &mut Context<'_>,
     ) -> impl Future<Output = Result<(), HandlerOutcome>> {
-        let deliveries = ctx.headers().get_str(RETRY_COUNT_HEADER).unwrap_or("1");
-        tracing::error!(payment.id, deliveries, "payment dead-lettered");
+        let copies = ctx.headers().get_str(RETRY_COUNT_HEADER).unwrap_or("0");
+        tracing::error!(payment.id, copies, "payment dead-lettered");
         ready(Ok(()))
     }
 }

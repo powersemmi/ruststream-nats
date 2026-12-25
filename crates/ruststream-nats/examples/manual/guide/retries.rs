@@ -1,10 +1,11 @@
 //! The service of the Retries and dead letters guide, written without the macros.
 //!
 //! ```text
-//! docker compose up -d
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! nats() { docker run --rm --network container:ruststream-nats natsio/nats-box nats "$@"; }
 //! nats stream add PAYMENTS --subjects 'payments.settle' --defaults
 //! nats stream add DEAD --subjects 'dead.*' --defaults
-//! cargo run --example manual_guide_retries --features testing -- run
+//! cargo run --example manual_guide_retries --features testing,ruststream/logging -- run
 //! nats pub payments.settle '{"id":1,"card":"4242","amount_cents":1250}'
 //! ```
 

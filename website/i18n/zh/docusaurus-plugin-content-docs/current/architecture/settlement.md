@@ -39,7 +39,7 @@ export const retries = {
   "atCap": "到达上限",
   "deadLetter": ["死信 subject：", "投递按到达时", "的原样", "发布"],
   "terminated": ["没有死信：", "JetStream 上 +TERM，", "Core 上", "不再处理"],
-  "lost": ["Core 副本在进程内等待它的延迟：", "计时器触发前停止就会丢失它"],
+  "lost": ["Core 副本在进程内等待它的延迟：", "进程在计时器触发前退出就会丢失它"],
   "handled": "已处理",
   "retries": "重试",
   "belowCap": "低于上限",

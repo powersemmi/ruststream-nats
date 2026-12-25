@@ -28,7 +28,7 @@ The crate has two features, both off by default.
 ## Example
 
 The service reads the subject `orders.created`.
-`cargo run --example nats_core --features testing -- run` starts it against a server on `localhost:4222`.
+`cargo run --example nats_core --features testing,ruststream/logging -- run` starts it against a server on `localhost:4222`.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

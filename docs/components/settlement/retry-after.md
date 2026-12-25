@@ -19,7 +19,8 @@ On a durable consumer the delayed message survives a restart of the service, bec
 A Core subject has no acknowledgement to carry a delay.
 The framework waits out the delay in the service's memory and publishes a copy of the message, payload and headers, back to the subject the subscription reads.
 The copy carries [`RETRY_COUNT_HEADER`](api:ruststream::runtime::RETRY_COUNT_HEADER), raised by one on every copy.
-A process that exits before the delay is over loses the copy.
+An orderly stop waits for the copy, up to the app's [`shutdown_timeout`](api:ruststream::runtime::RustStream::shutdown_timeout).
+A crash, a kill, or a stop that the timeout cuts short loses it.
 A [`CoreWildcard`](../subscriptions/core-wildcard.md) reads many subjects, so its mount site names where the copy goes with [`out_retry`](./out-retry.md).
 A [cap](./retries.md) declared at the mount site ends the retries of one message.
 

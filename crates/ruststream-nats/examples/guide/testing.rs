@@ -4,6 +4,7 @@
 //!
 //! ```text
 //! cargo test --example guide_testing --features testing
+//! docker compose -f docker-compose.test.yml up -d --wait
 //! NATS_TEST_URL=nats://localhost:4222 cargo test --example guide_testing --features testing
 //! ```
 

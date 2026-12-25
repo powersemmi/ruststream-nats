@@ -284,6 +284,9 @@ impl PendingResponse for NatsPendingResponse {
 impl Requester for NatsRequester {
     type Pending = NatsPendingResponse;
 
+    /// The time of the request bounds the sending too: a client that is reconnecting and whose
+    /// queue is full takes nothing, and the request then fails with
+    /// [`NatsError::RequestTimeout`], not sent.
     async fn send_request(
         &self,
         msg: OutgoingMessage<'_, BytesMut>,
@@ -291,12 +294,19 @@ impl Requester for NatsRequester {
         timeout: Option<Duration>,
         _by: FromFramework,
     ) -> Result<NatsPendingResponse, NatsError> {
-        let inbox = self.open(msg).await?;
+        // A time too long for the clock to hold is no limit at all.
+        let until = Instant::now().checked_add(timeout.unwrap_or(self.timeout));
+        let sending = self.open(msg);
+        let (inbox, subject) = match until {
+            Some(until) => timeout_at(until, sending)
+                .await
+                .map_err(|_| NatsError::RequestTimeout)??,
+            None => sending.await?,
+        };
         Ok(NatsPendingResponse {
-            inbox: inbox.0,
-            subject: inbox.1,
-            // A time too long for the clock to hold is no limit at all.
-            until: Instant::now().checked_add(timeout.unwrap_or(self.timeout)),
+            inbox,
+            subject,
+            until,
         })
     }
 }

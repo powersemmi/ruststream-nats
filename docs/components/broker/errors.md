@@ -20,7 +20,7 @@ The `async-nats` error behind it is its `source`, so the client's types stay out
 | `Subscribe` | the server refused a Core NATS subscription, such as one to a malformed subject |
 | `JetStream` | a stream or a consumer could not be found or created, a JetStream publish was refused or not stored, or an acknowledgement failed |
 | `Publish` | a publish was refused: a subject or a header the protocol cannot carry, a message over the server's payload limit, or a request nobody subscribes to |
-| `RequestTimeout` | the deprecated `RequestReply::request` call got no response within its timeout |
+| `RequestTimeout` | the time of a request ran out before the client took it, as in a long disconnect, or the deprecated `RequestReply::request` call got no response within its timeout |
 | `Closed` | a publisher was used after the broker shut down; it carries the subject |
 | `Shutdown` | draining the connection at shutdown failed |
 | `InvalidOptions` | a descriptor names an empty subject, or a delayed copy is sent to a `CoreSubject` that holds a pattern |

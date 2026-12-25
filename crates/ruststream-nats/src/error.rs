@@ -29,7 +29,8 @@ pub enum NatsError {
     #[error("nats shutdown error: {0}")]
     Shutdown(#[source] Box<dyn StdError + Send + Sync>),
 
-    /// A request / reply operation timed out before a reply was received.
+    /// The time of a request ran out before the client took it, or, for the deprecated
+    /// `RequestReply::request`, before a response came.
     #[error("nats request timed out")]
     RequestTimeout,
 

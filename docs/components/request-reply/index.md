@@ -31,7 +31,7 @@ A response sent while the connection is down is lost, and the request then times
 
 | Variant | When |
 |---|---|
-| `NotSent` | the request did not encode, or the client did not take it, as after the broker shut down |
+| `NotSent` | the request did not encode, or the client did not take it: the broker had shut down, or the time ran out while the client was disconnected and its queue was full |
 | `TimedOut` | no response came in time |
 | `Failed` | nothing subscribes to the subject, reported as [`NatsError::Publish`](api:ruststream_nats::NatsError::Publish) as soon as the server says so, or the connection closed during the wait, [`NatsError::Closed`](api:ruststream_nats::NatsError::Closed) |
 | `Decode` | the response does not read as the response type |

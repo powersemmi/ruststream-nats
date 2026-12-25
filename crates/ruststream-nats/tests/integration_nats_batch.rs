@@ -11,10 +11,8 @@ use std::time::Duration;
 
 use async_nats::jetstream::stream::Config as StreamConfig;
 use futures::StreamExt;
-use ruststream::{
-    BatchSubscriber, Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Settle,
-    nonzero,
-};
+use ruststream::runtime::PublishExt;
+use ruststream::{BatchSubscriber, Broker, ConnectedBroker, IncomingMessage, Settle, nonzero};
 use ruststream_nats::{
     ConnectedNatsBroker, JetStreamSubject, NatsBroker, NatsPublish, NonZeroDuration,
 };
@@ -22,6 +20,7 @@ use tokio::time::timeout;
 
 use crate::lent::Lent;
 use crate::live;
+use crate::raw::raw;
 
 const WAIT: Duration = Duration::from_secs(2);
 
@@ -94,7 +93,9 @@ async fn the_batch_size_caps_the_pull_batch() {
     let total = 7u8;
     for i in 0..total {
         publisher
-            .publish(OutgoingMessage::new(fx.subject.as_str(), &[i]), None)
+            .message(&raw([i]))
+            .to(&fx.subject)
+            .publish()
             .await
             .expect("publish failed");
     }
@@ -154,7 +155,9 @@ async fn batches_skip_empty_fetches() {
         // Longer than pull_expires, so the first fetch comes back empty and is retried.
         tokio::time::sleep(Duration::from_millis(400)).await;
         publisher
-            .publish(OutgoingMessage::new(subject.as_str(), b"late"), None)
+            .message(&raw(b"late"))
+            .to(&subject)
+            .publish()
             .await
             .expect("publish failed");
     });
@@ -190,7 +193,9 @@ async fn batches_can_be_reentered() {
 
     let publisher = fx.connected.publisher(NatsPublish);
     publisher
-        .publish(OutgoingMessage::new(fx.subject.as_str(), b"one"), None)
+        .message(&raw(b"one"))
+        .to(&fx.subject)
+        .publish()
         .await
         .expect("publish failed");
 
@@ -216,7 +221,9 @@ async fn batches_can_be_reentered() {
     }
 
     publisher
-        .publish(OutgoingMessage::new(fx.subject.as_str(), b"two"), None)
+        .message(&raw(b"two"))
+        .to(&fx.subject)
+        .publish()
         .await
         .expect("publish failed");
     {

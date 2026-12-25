@@ -19,7 +19,8 @@ pub mod prelude;
 pub use broker::{ClosedNatsBroker, ConnectedNatsBroker, NatsBroker};
 pub use error::NatsError;
 pub use jetstream::{
-    JetStreamOptions, JetStreamPublish, JetStreamPublishSteps, JetStreamPublisher, PublishAck,
+    JetStreamOptions, JetStreamPublish, JetStreamPublishSteps, JetStreamPublisher, OnStatus,
+    PublishAck,
 };
 pub use message::{CoreMessage, JetStreamMessage, NatsMessage, PARTITION_KEY_HEADER};
 pub use publisher::{NatsPublish, NatsPublishPolicy, NatsPublisher};

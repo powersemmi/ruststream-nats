@@ -14,7 +14,9 @@ use std::sync::Arc;
 
 use async_nats::Client;
 use bytes::BytesMut;
-use ruststream::{OutgoingMessage, PairError, PublishOutcome, PublishPolicy, Publisher, Take};
+use ruststream::{
+    FromFramework, OutgoingMessage, PairError, PublishOutcome, PublishPolicy, Publisher, Take,
+};
 
 use crate::broker::{ConnectedNatsBroker, Link, NatsConnection};
 #[cfg(feature = "testing")]
@@ -40,7 +42,7 @@ mod sealed {
 
 /// A publish policy that pairs with a connected NATS broker without I/O.
 ///
-/// Both NATS policies hold nothing but publish options, so bringing one alive is a constructor
+/// Both NATS policies hold nothing but settings, so bringing one alive is a constructor
 /// call rather than broker work. That is what lets
 /// [`ConnectedNatsBroker::publisher`](crate::ConnectedNatsBroker::publisher) be synchronous;
 /// [`PublishPolicy::pair`], the framework-side entry point, delegates here.
@@ -143,26 +145,25 @@ impl NatsPublishPolicy for NatsPublish {
 /// ```
 /// # mod demo {
 /// use std::io;
-/// use std::time::Duration;
 ///
-/// use ruststream::OutgoingMessage;
+/// use ruststream::runtime::PublishExt;
 /// use ruststream_nats::prelude::*;
+/// use serde::Serialize;
+///
+/// #[derive(Serialize, Outgoing)]
+/// #[outgoing(name = "services.started")]
+/// struct Started {
+///     service: &'static str,
+/// }
 ///
 /// #[ruststream::app]
 /// fn app() -> impl App {
-///     RustStream::new(AppInfo::new("requester", "0.1.0")).with_broker(
+///     RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(
 ///         NatsBroker::new("nats://localhost:4222"),
 ///         |b| {
-///             b.after_startup(Publish, async move |requester| -> io::Result<()> {
-///                 let reply = requester
-///                     .request(
-///                         OutgoingMessage::new("questions", b"what is the answer?"),
-///                         Duration::from_secs(2),
-///                     )
-///                     .await
-///                     .map_err(io::Error::other)?;
-///                 tracing::info!(answer = %String::from_utf8_lossy(reply.payload()), "replied");
-///                 Ok(())
+///             b.after_startup(Publish, async move |publisher| -> io::Result<()> {
+///                 let started = Started { service: "orders" };
+///                 publisher.message(&started).publish().await.map_err(io::Error::other)
 ///             })
 ///         },
 ///     )
@@ -229,10 +230,11 @@ impl Publisher for NatsPublisher {
     /// A refusal raised before the client takes the message (the broker has shut down, a header
     /// has no NATS form) hands the message back. One the client raises after it took the payload
     /// carries none: `async-nats` keeps the buffer.
-    async fn publish<'msg>(
+    async fn send<'msg>(
         &self,
         msg: OutgoingMessage<'msg, BytesMut>,
         _options: Option<&Self::Options>,
+        _by: FromFramework,
     ) -> PublishOutcome<'msg, Self::Error, Take> {
         let connection = match &self.link {
             Link::Nats(connection) => connection,

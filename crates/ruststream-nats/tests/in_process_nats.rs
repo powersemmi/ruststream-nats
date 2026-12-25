@@ -9,26 +9,28 @@
 #![cfg(feature = "testing")]
 
 use std::pin::pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_nats::ConnectOptions;
 use futures::{FutureExt, Stream, StreamExt};
-use ruststream::runtime::{App, AppInfo, HandlerOutcome, RustStream};
+use ruststream::runtime::{App, AppInfo, HandlerOutcome, PublishExt, RustStream};
 use ruststream::testing::{InProcess, TestApp, expect_published};
 use ruststream::{
-    AckError, BatchSubscriber, BytesMut, ConnectedBroker, HeaderMap, IncomingMessage, Outgoing,
-    OutgoingMessage, Partitioned, Publisher, RequestReply, Settle, Subscriber, nonzero, subscriber,
+    AckError, BatchSubscriber, BytesMut, ConnectedBroker, FromFramework, HeaderMap,
+    IncomingMessage, Outgoing, OutgoingMessage, Partitioned, Publisher, RequestReply, Settle,
+    Subscriber, nonzero, subscriber,
 };
 use ruststream_nats::{
     ConnectedNatsBroker, CoreSubject, CoreWildcard, DeliverPolicy, JetStreamOptions,
-    JetStreamPublish, JetStreamSubject, NatsBroker, NatsError, NatsMessage, NatsPublish,
-    NatsSubscriber, NonZeroDuration, PARTITION_KEY_HEADER,
+    JetStreamPublish, JetStreamPublishSteps, JetStreamSubject, NatsBroker, NatsError, NatsMessage,
+    NatsPublish, NatsSubscriber, NonZeroDuration, PARTITION_KEY_HEADER,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::lent::Lent;
+use crate::raw::{raw, refusal, store};
 
 const WAIT: Duration = Duration::from_secs(1);
 
@@ -100,7 +102,9 @@ async fn pub_sub_round_trip_through_broker_traits() {
     let publisher = broker.publisher(NatsPublish);
 
     publisher
-        .publish(OutgoingMessage::new("orders.created", b"o1"), None)
+        .message(&raw(b"o1"))
+        .to("orders.created")
+        .publish()
         .await
         .expect("publish");
 
@@ -142,14 +146,18 @@ async fn a_publish_takes_any_subject_the_frame_carries() {
     let publisher = broker.publisher(NatsPublish);
 
     publisher
-        .publish(OutgoingMessage::new("orders:v1.created", b"x"), None)
+        .message(&raw(b"x"))
+        .to("orders:v1.created")
+        .publish()
         .await
         .expect("a colon is an ordinary character");
     let err = publisher
-        .publish(OutgoingMessage::new("orders created", b"x"), None)
+        .message(&raw(b"x"))
+        .to("orders created")
+        .publish()
         .await
         .expect_err("whitespace breaks the frame");
-    assert!(matches!(err.error(), NatsError::Publish(_)), "got {err}");
+    assert!(matches!(refusal(&err), NatsError::Publish(_)), "got {err}");
 
     assert_eq!(waiting(&mut subscriber), [b"x".to_vec()]);
 }
@@ -197,7 +205,9 @@ async fn wildcard_subscription_receives_matching_subjects() {
         ("payments.captured", b"c"),
     ] {
         publisher
-            .publish(OutgoingMessage::new(subject, payload), None)
+            .message(&raw(payload))
+            .to(subject)
+            .publish()
             .await
             .expect("publish");
     }
@@ -234,7 +244,9 @@ async fn a_queue_group_splits_the_subject_between_its_members() {
 
     for payload in [b"1".as_slice(), b"2"] {
         publisher
-            .publish(OutgoingMessage::new("jobs", payload), None)
+            .message(&raw(payload))
+            .to("jobs")
+            .publish()
             .await
             .expect("publish");
     }
@@ -264,7 +276,9 @@ async fn one_queue_group_name_is_one_group_across_subjects() {
 
     for _ in 0..4 {
         publisher
-            .publish(OutgoingMessage::new("orders.created", b"job"), None)
+            .message(&raw(b"job"))
+            .to("orders.created")
+            .publish()
             .await
             .expect("publish");
     }
@@ -292,7 +306,9 @@ async fn a_core_delivery_refuses_both_settlements_and_is_not_redelivered() {
 
     for payload in [b"acked".as_slice(), b"requeued", b"dropped"] {
         publisher
-            .publish(OutgoingMessage::new("orders", payload), None)
+            .message(&raw(payload))
+            .to("orders")
+            .publish()
             .await
             .expect("publish");
     }
@@ -329,7 +345,9 @@ async fn a_core_delivery_reports_no_native_delayed_redelivery() {
         .expect("subscribe");
     broker
         .publisher(NatsPublish)
-        .publish(OutgoingMessage::new("orders.core", b"once"), None)
+        .message(&raw(b"once"))
+        .to("orders.core")
+        .publish()
         .await
         .expect("publish");
 
@@ -354,7 +372,9 @@ async fn a_jetstream_requeue_redelivers_and_a_termination_drops() {
         .expect("subscribe");
     broker
         .publisher(NatsPublish)
-        .publish(OutgoingMessage::new("orders.requeued", b"once"), None)
+        .message(&raw(b"once"))
+        .to("orders.requeued")
+        .publish()
         .await
         .expect("publish");
 
@@ -379,7 +399,9 @@ async fn a_jetstream_delivery_holds_a_delayed_redelivery_itself() {
         .expect("subscribe");
     broker
         .publisher(NatsPublish)
-        .publish(OutgoingMessage::new("orders.durable", b"once"), None)
+        .message(&raw(b"once"))
+        .to("orders.durable")
+        .publish()
         .await
         .expect("publish");
 
@@ -413,7 +435,9 @@ async fn a_jetstream_delivery_dropped_unsettled_comes_back_after_ack_wait() {
         .expect("subscribe");
     broker
         .publisher(NatsPublish)
-        .publish(OutgoingMessage::new("orders.slow", b"lost?"), None)
+        .message(&raw(b"lost?"))
+        .to("orders.slow")
+        .publish()
         .await
         .expect("publish");
 
@@ -438,7 +462,9 @@ async fn settling_after_the_connection_closed_is_refused() {
         .expect("subscribe");
     broker
         .publisher(NatsPublish)
-        .publish(OutgoingMessage::new("orders.late", b"x"), None)
+        .message(&raw(b"x"))
+        .to("orders.late")
+        .publish()
         .await
         .expect("publish");
     let mut stream = Box::pin(subscriber.stream());
@@ -467,7 +493,9 @@ async fn a_consumer_reads_its_filter_subject() {
     let publisher = broker.publisher(NatsPublish);
     for subject in ["orders.created", "orders.cancelled"] {
         publisher
-            .publish(OutgoingMessage::new(subject, subject.as_bytes()), None)
+            .message(&raw(subject.as_bytes()))
+            .to(subject)
+            .publish()
             .await
             .expect("publish");
     }
@@ -482,7 +510,9 @@ async fn a_new_consumer_starts_where_its_deliver_policy_says() {
     let broker = connected().await;
     broker
         .publisher(JetStreamPublish::default().expect_stream("ORDERS"))
-        .publish(OutgoingMessage::new("orders.created", b"stored"), None)
+        .message(&raw(b"stored"))
+        .to("orders.created")
+        .publish()
         .await
         .expect("the stream the publish expects stores it");
 
@@ -512,29 +542,107 @@ async fn a_jetstream_publish_is_acknowledged_by_the_stream_that_stores_it() {
         .expect("subscribe");
     let publisher = broker.publisher(JetStreamPublish::default());
 
-    let ack = publisher
-        .publish_ack(OutgoingMessage::new("orders.created", b"a"), None)
-        .await
-        .expect("the ORDERS stream captures the subject");
+    let ack = store(
+        &publisher,
+        "orders.created",
+        b"a",
+        JetStreamOptions::default(),
+    )
+    .await
+    .expect("the ORDERS stream captures the subject");
     assert_eq!((ack.stream.as_str(), ack.sequence), ("ORDERS", 1));
-    let ack = publisher
-        .publish_ack(OutgoingMessage::new("orders.shipped", b"b"), None)
-        .await
-        .expect("publish");
+    let ack = store(
+        &publisher,
+        "orders.shipped",
+        b"b",
+        JetStreamOptions::default(),
+    )
+    .await
+    .expect("publish");
     assert_eq!(ack.sequence, 2);
 
-    let err = publisher
-        .publish_ack(OutgoingMessage::new("payments.captured", b"c"), None)
-        .await
-        .expect_err("no stream stores this subject");
-    assert!(matches!(err.error(), NatsError::JetStream(_)), "got {err}");
+    let err = store(
+        &publisher,
+        "payments.captured",
+        b"c",
+        JetStreamOptions::default(),
+    )
+    .await
+    .expect_err("no stream stores this subject");
+    assert!(
+        matches!(refusal(&err), NatsError::JetStream(_)),
+        "got {err}"
+    );
 
-    let err = broker
-        .publisher(JetStreamPublish::default().expect_stream("PAYMENTS"))
-        .publish_ack(OutgoingMessage::new("orders.created", b"d"), None)
+    let err = store(
+        &broker.publisher(JetStreamPublish::default().expect_stream("PAYMENTS")),
+        "orders.created",
+        b"d",
+        JetStreamOptions::default(),
+    )
+    .await
+    .expect_err("the subject is stored in ORDERS");
+    assert!(
+        matches!(refusal(&err), NatsError::JetStream(_)),
+        "got {err}"
+    );
+}
+
+// What asks for the stream's answer is read once the stream has stored the message, beside the
+// expectations of the policy, which a call that names no option of its own still publishes under.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_status_of_a_publish_is_read_once_the_stream_stores_it() {
+    let broker = connected().await;
+    let publisher = broker.publisher(JetStreamPublish::default().expect_stream("ORDERS"));
+    let read = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&read);
+
+    publisher
+        .message(&raw(b"a"))
+        .to("orders.created")
+        .status(move |stored| {
+            seen.lock().expect("unpoisoned").push((
+                stored.stream.clone(),
+                stored.sequence,
+                stored.duplicate,
+            ));
+        })
+        .publish()
         .await
-        .expect_err("the subject is stored in ORDERS");
-    assert!(matches!(err.error(), NatsError::JetStream(_)), "got {err}");
+        .expect("the ORDERS stream stores it");
+
+    assert_eq!(
+        read.lock().expect("unpoisoned").as_slice(),
+        [("ORDERS".to_owned(), 1, false)]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_status_of_a_refused_publish_is_not_read() {
+    let broker = connected().await;
+    let _consumer = broker
+        .subscribe_with(JetStreamSubject::new("orders.>", "ORDERS"))
+        .await
+        .expect("subscribe");
+    let publisher = broker.publisher(JetStreamPublish::default().expect_stream("ORDERS"));
+    let read = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&read);
+
+    let err = publisher
+        .message(&raw(b"a"))
+        .to("payments.captured")
+        .status(move |_| {
+            seen.fetch_add(1, Ordering::Relaxed);
+        })
+        .publish()
+        .await
+        .expect_err("the policy expects ORDERS, which does not store this subject");
+
+    assert!(
+        matches!(refusal(&err), NatsError::JetStream(_)),
+        "got {err}"
+    );
+    assert_eq!(read.load(Ordering::Relaxed), 0);
 }
 
 // A stream serves the subjects it captures: naming it on a publish to another subject does not
@@ -546,12 +654,18 @@ async fn a_named_stream_refuses_a_subject_it_does_not_serve() {
         .subscribe_with(JetStreamSubject::new("orders.*", "ORDERS"))
         .await
         .expect("subscribe");
-    let err = broker
-        .publisher(JetStreamPublish::default().expect_stream("ORDERS"))
-        .publish_ack(OutgoingMessage::new("payments.created", b"x"), None)
-        .await
-        .expect_err("ORDERS does not serve payments.created");
-    assert!(matches!(err.error(), NatsError::JetStream(_)), "got {err}");
+    let err = store(
+        &broker.publisher(JetStreamPublish::default().expect_stream("ORDERS")),
+        "payments.created",
+        b"x",
+        JetStreamOptions::default(),
+    )
+    .await
+    .expect_err("ORDERS does not serve payments.created");
+    assert!(
+        matches!(refusal(&err), NatsError::JetStream(_)),
+        "got {err}"
+    );
     assert_eq!(waiting(&mut consumer), Vec::<Vec<u8>>::new());
 }
 
@@ -565,7 +679,9 @@ async fn a_durable_hands_what_a_closed_subscription_left_to_the_next_one() {
     let publisher = broker.publisher(NatsPublish);
     for payload in [b"delayed", b"unread!"] {
         publisher
-            .publish(OutgoingMessage::new("orders.parked", payload), None)
+            .message(&raw(payload))
+            .to("orders.parked")
+            .publish()
             .await
             .expect("publish");
     }
@@ -605,7 +721,9 @@ async fn a_durable_reads_through_the_filter_it_was_last_opened_with() {
     let publisher = broker.publisher(NatsPublish);
     for subject in ["orders.a.created", "orders.b.created"] {
         publisher
-            .publish(OutgoingMessage::new(subject, subject.as_bytes()), None)
+            .message(&raw(subject.as_bytes()))
+            .to(subject)
+            .publish()
             .await
             .expect("publish");
     }
@@ -628,7 +746,9 @@ async fn a_publish_racing_shutdown_never_lands_after_it() {
         let racing = tokio::spawn(async move {
             let mut landed = 0_u64;
             while publisher
-                .publish(OutgoingMessage::new("race", b"x"), None)
+                .message(&raw(b"x"))
+                .to("race")
+                .publish()
                 .await
                 .is_ok()
             {
@@ -659,12 +779,7 @@ async fn the_stream_checks_the_expectations_a_publish_states() {
         .expect("subscribe");
     let publisher = broker.publisher(JetStreamPublish::default().expect_stream("LEDGER"));
     let publish = async |payload: &'static [u8], options: JetStreamOptions| {
-        publisher
-            .publish_ack(
-                OutgoingMessage::new("ledger.entry", payload),
-                Some(&options),
-            )
-            .await
+        store(&publisher, "ledger.entry", payload, options.clone()).await
     };
 
     let first = publish(
@@ -709,7 +824,7 @@ async fn the_stream_checks_the_expectations_a_publish_states() {
             .await
             .expect_err("the stream moved on");
         assert!(
-            matches!(err.error(), NatsError::JetStream(_)),
+            matches!(refusal(&err), NatsError::JetStream(_)),
             "{stale:?}: {err}"
         );
     }
@@ -740,14 +855,11 @@ async fn the_jetstream_settings_reach_the_message_as_protocol_headers() {
         .expect("subscribe");
     broker
         .publisher(JetStreamPublish::default().expect_stream("ORDERS"))
-        .publish(
-            OutgoingMessage::new("orders.created", b"js"),
-            Some(&JetStreamOptions {
-                message_id: Some("order-7".into()),
-                expect_last_sequence: Some(0),
-                ..JetStreamOptions::default()
-            }),
-        )
+        .message(&raw(b"js"))
+        .to("orders.created")
+        .message_id("order-7")
+        .expect_last_sequence(0)
+        .publish()
         .await
         .expect("publish");
 
@@ -768,15 +880,16 @@ async fn a_message_over_the_server_payload_limit_is_refused() {
     let publisher = broker.publisher(NatsPublish);
     let payload = vec![0; 1024 * 1024 + 1];
     let err = publisher
-        .publish(OutgoingMessage::new("orders", payload.as_slice()), None)
+        .message(&raw(payload.as_slice()))
+        .to("orders")
+        .publish()
         .await
         .expect_err("over the server's default max_payload");
-    assert!(matches!(err.error(), NatsError::Publish(_)), "got {err}");
+    assert!(matches!(refusal(&err), NatsError::Publish(_)), "got {err}");
     publisher
-        .publish(
-            OutgoingMessage::new("orders", vec![0; 1024 * 1024].as_slice()),
-            None,
-        )
+        .message(&raw(vec![0; 1024 * 1024].as_slice()))
+        .to("orders")
+        .publish()
         .await
         .expect("at the limit");
 }
@@ -788,10 +901,10 @@ async fn a_header_with_no_nats_form_is_refused() {
     headers.insert("x-note", "line one\r\nline two");
     let err = broker
         .publisher(NatsPublish)
-        .publish(
-            OutgoingMessage::new("orders", b"x").with_headers(headers),
-            None,
-        )
+        .message(&raw(b"x"))
+        .to("orders")
+        .with_headers(headers)
+        .publish()
         .await
         .expect_err("a header value is one line");
     assert!(err.to_string().contains("x-note"), "got {err}");
@@ -807,11 +920,13 @@ async fn publisher_errors_after_shutdown() {
     broker.shutdown().await.expect("shutdown");
 
     let err = publisher
-        .publish(OutgoingMessage::new("orders.created", b"too late"), None)
+        .message(&raw(b"too late"))
+        .to("orders.created")
+        .publish()
         .await
         .expect_err("publishing through a closed transport must fail");
     assert!(
-        matches!(err.error(), NatsError::Closed { subject } if subject == "orders.created"),
+        matches!(refusal(&err), NatsError::Closed { subject } if subject == "orders.created"),
         "the error must name the subject it could not reach, got: {err}",
     );
 }
@@ -827,7 +942,9 @@ async fn the_closed_broker_reports_what_the_connection_carried() {
     let publisher = broker.publisher(NatsPublish);
     for subject in ["counted", "unheard"] {
         publisher
-            .publish(OutgoingMessage::new(subject, b"x"), None)
+            .message(&raw(b"x"))
+            .to(subject)
+            .publish()
             .await
             .expect("publish");
     }
@@ -860,7 +977,9 @@ async fn a_connection_without_echo_does_not_hear_itself() {
 
     broker
         .publisher(NatsPublish)
-        .publish(OutgoingMessage::new("orders", b"mine"), None)
+        .message(&raw(b"mine"))
+        .to("orders")
+        .publish()
         .await
         .expect("publish");
     assert_eq!(waiting(&mut subscriber), Vec::<Vec<u8>>::new());
@@ -893,10 +1012,9 @@ async fn request_reply_round_trip() {
         assert!(reply_to.starts_with("_INBOX."), "got {reply_to}");
         let payload = format!("reply:{}", String::from_utf8_lossy(req.payload()));
         responder_publisher
-            .publish(
-                OutgoingMessage::new(reply_to.as_str(), payload.as_bytes()),
-                None,
-            )
+            .message(&raw(payload.as_bytes()))
+            .to(&reply_to)
+            .publish()
             .await
             .expect("reply");
     };
@@ -952,10 +1070,10 @@ async fn headers_are_propagated_to_subscribers() {
     headers.insert("correlation-id", "abc-1");
     broker
         .publisher(NatsPublish)
-        .publish(
-            OutgoingMessage::new("orders", b"{}").with_headers(headers),
-            None,
-        )
+        .message(&raw(b"{}"))
+        .to("orders")
+        .with_headers(headers)
+        .publish()
         .await
         .expect("publish");
 
@@ -976,14 +1094,16 @@ async fn partition_key_header_is_surfaced() {
     headers.insert(PARTITION_KEY_HEADER, "tenant-a");
     let publisher = broker.publisher(NatsPublish);
     publisher
-        .publish(
-            OutgoingMessage::new("events", b"keyed").with_headers(headers),
-            None,
-        )
+        .message(&raw(b"keyed"))
+        .to("events")
+        .with_headers(headers)
+        .publish()
         .await
         .expect("publish");
     publisher
-        .publish(OutgoingMessage::new("events", b"bare"), None)
+        .message(&raw(b"bare"))
+        .to("events")
+        .publish()
         .await
         .expect("publish");
 
@@ -1003,7 +1123,9 @@ async fn broker_observes_published_log() {
     let publisher = broker.publisher(NatsPublish);
     for payload in [b"first".as_slice(), b"second"] {
         publisher
-            .publish(OutgoingMessage::new("events", payload), None)
+            .message(&raw(payload))
+            .to("events")
+            .publish()
             .await
             .expect("publish");
     }
@@ -1024,7 +1146,11 @@ async fn published_payload_is_the_buffer_the_framework_wrote() {
     let written_at = payload.as_ptr();
     broker
         .publisher(NatsPublish)
-        .publish(OutgoingMessage::produced("events", payload), None)
+        .send(
+            OutgoingMessage::produced("events", payload),
+            None,
+            FromFramework::__VALUE,
+        )
         .await
         .expect("publish");
 
@@ -1045,7 +1171,9 @@ async fn stream_can_be_reentered() {
     let publisher = broker.publisher(NatsPublish);
 
     publisher
-        .publish(OutgoingMessage::new("orders", b"one"), None)
+        .message(&raw(b"one"))
+        .to("orders")
+        .publish()
         .await
         .expect("publish one");
     {
@@ -1053,7 +1181,9 @@ async fn stream_can_be_reentered() {
         assert_eq!(next_payload(&mut stream).await, b"one");
     }
     publisher
-        .publish(OutgoingMessage::new("orders", b"two"), None)
+        .message(&raw(b"two"))
+        .to("orders")
+        .publish()
         .await
         .expect("publish two");
     let mut stream = Box::pin(subscriber.stream());
@@ -1072,7 +1202,9 @@ async fn a_core_batch_is_capped_by_the_size_the_stream_is_opened_with() {
         .expect("subscribe");
     for i in 0u8..5 {
         publisher
-            .publish(OutgoingMessage::new("batch.order", &[i]), None)
+            .message(&raw([i]))
+            .to("batch.order")
+            .publish()
             .await
             .expect("publish");
     }
@@ -1104,7 +1236,9 @@ async fn a_jetstream_batch_hands_over_what_the_consumer_has() {
         .expect("subscribe");
     for i in 0u8..5 {
         publisher
-            .publish(OutgoingMessage::new("batch.js", &[i]), None)
+            .message(&raw([i]))
+            .to("batch.js")
+            .publish()
             .await
             .expect("publish");
     }

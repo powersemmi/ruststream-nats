@@ -15,7 +15,7 @@ NATS 自己把应答与请求对应起来。
 请求带有一个 inbox，即它专属的 subject，应答就发布到这个 inbox。
 
 示例是同一个应用中的两个服务。
-定价服务回答价格查询，订单服务向它询问每个订单的价格。
+订单服务为每个订单向定价服务请求价格，定价服务给出应答。
 
 ## 响应方 {/* #the-responder */}
 
@@ -35,7 +35,7 @@ NATS 自己把应答与请求对应起来。
 </Tabs>
 
 请求到达时，它的 inbox 在 `reply-to` 消息头里，`ctx.headers().reply_to()` 读取它。
-`quote` 用 [`to(inbox)`](../components/request-reply/responders.md) 通过它的 `Answers` 槽位发布价格，因为目的地要到每个请求时才知道。
+`quote` 用 [`to(inbox)`](../components/request-reply/responders.md) 通过它的 `Responses` 槽位发布价格，因为目的地要到每个请求时才知道。
 因此 `Price` 不声明自己的 subject。
 没有价格的商品得不到应答，请求方的超时结束等待。
 
@@ -60,17 +60,23 @@ NATS 自己把应答与请求对应起来。
 </TabItem>
 </Tabs>
 
-`price_order` 从一个流读取新订单，并在 `prices.quote` 上询问每个订单的价格。
-`Pricing` 槽位的约束是 `Out<impl RequestReply, _>`：主体说明它需要[请求-应答](../components/request-reply/index.md)，但不指名任何 Broker。
-应用把这个槽位与普通的 `Publish` 策略配对，在 NATS 上，该策略的发布者具备请求-应答能力。
-[`request`](api:ruststream::RequestReply::request) 用一个新的 inbox 发布问题，并以其上的第一条消息作为结果。
-问题是一条原始消息，所以主体自己编码问题、解码应答，这里用的是 `serde_json`。
+`price_order` 从一个流读取新订单，并为每个订单的价格向 `prices.quote` 发出请求。
+`Pricing` 槽位的约束是 `Out<impl Requester, _>`：主体说明它会[发出请求](../components/request-reply/index.md)，但不指名任何 Broker。
+应用把这个槽位与 `Request` 策略配对，`Request.timeout(..)` 给每个请求两秒。
+`PriceRequest` 声明了自己的 subject 和应答类型 `Price`。
+`pricing.message(&request).request().response().await` 用槽位的编解码器编码请求、解码应答。
+每个请求都有自己的 inbox，所以应答只会回到它所属的请求。
 价格确定后，订单的回复 `Priced` 随即发出。
 
-请求有两种失败方式。
-没有任何订阅读取该 subject 时，服务器立即以 "no responders" 应答。
-响应方存在却一直沉默时，请求在超时后返回 [`NatsError::RequestTimeout`](api:ruststream_nats::NatsError::RequestTimeout) 错误，这里的超时是两秒。
-无论哪种情况，订单都在流上等待 30 秒，然后再问一次。
+拿不到价格的请求以 [`RequestError`](api:ruststream::runtime::RequestError) 结束。
+没有任何订阅读取该 subject 时，服务器立即报告 "no responders"，请求以 `Failed` 失败。
+响应方存在却一直沉默时，请求在时限到达后以 `TimedOut` 失败。
+连接关闭同样使请求失败；短暂断线时客户端会重新连接，请求继续等待，直到时限用完。
+连接中断期间发出的响应会丢失，请求随后超时。
+以上情况下，订单都在流上等待 30 秒，然后重新发出请求。
+到第五次投递时仍没有价格的订单会转入 `dead.orders`。
+[覆盖 `dead.*` 的流](./retries.md)会保存它，直到有人读取。
+无法读成 `Price` 的应答是 `Decode`，订单被丢弃。
 
 ## 应用 {/* #the-app */}
 
@@ -89,8 +95,8 @@ NATS 自己把应答与请求对应起来。
 </TabItem>
 </Tabs>
 
-两个槽位都使用普通的 `Publish` 策略：一个发布应答，另一个提出问题。
-启动钩子也以同样的方式提问：调用 `b.after_startup(Publish, ..)`，在交给它的发布者上调用 `request`。
+`Responses` 槽位使用普通的 `Publish` 策略，`Pricing` 槽位使用 `Request`。
+启动钩子以同样的方式发出请求：调用 `b.after_startup(Request, ..)`，在交给它的发布者上调用 `.message(..).request()`。
 
 示例文件中的测试在进程内的一个应用中运行这两部分。
 进程内 NATS 把请求路由到应用自己的响应方，在没有订阅读取该 subject 时应答 "no responders"，并让沉默的响应方超时。

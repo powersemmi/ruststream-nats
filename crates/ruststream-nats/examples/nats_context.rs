@@ -4,8 +4,10 @@
 //!
 //! ```text
 //! cargo test --example nats_context --features testing
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! nats() { docker run --rm --network container:ruststream-nats natsio/nats-box nats "$@"; }
 //! nats stream add ORDERS --subjects 'orders.*' --defaults
-//! cargo run --example nats_context --features testing -- run
+//! cargo run --example nats_context --features testing,ruststream/logging -- run
 //! ```
 
 use ruststream_nats::context::keys::{

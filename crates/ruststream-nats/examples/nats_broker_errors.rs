@@ -22,9 +22,10 @@ async fn ship(order: &Order, Out(shipments): Out<impl Publisher, Shipments>) -> 
             .collect(),
     };
     if let Err(err) = shipments.message(&shipment).publish().await {
-        // The error names the subject and the server's reason.
-        tracing::warn!(subscription = "orders.created", order.id, error = %err, "shipment not published");
-        return HandlerOutcome::retry();
+        // The error names the subject and the server's reason. The size comes from the order, so
+        // another attempt would be refused the same way.
+        tracing::error!(subscription = "orders.created", order.id, error = %err, "shipment not published, order dropped");
+        return HandlerOutcome::drop();
     }
     HandlerOutcome::ack()
 }
@@ -97,7 +98,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_shipment_over_the_payload_limit_retries_the_order() -> Result<(), Box<dyn Error>> {
+    async fn a_shipment_over_the_payload_limit_drops_the_order() -> Result<(), Box<dyn Error>> {
         let tb = TestApp::start(app()).await?;
         // A hundred thousand labels encode to more than the server's 1 MiB payload limit.
         tb.broker::<NatsBroker>()
@@ -111,7 +112,7 @@ mod tests {
         tb.broker::<NatsBroker>()
             .subscriber("orders.created")
             .assert_called_once()
-            .settled(HandlerOutcome::retry());
+            .settled(HandlerOutcome::drop());
         tb.broker::<NatsBroker>()
             .published::<Shipment>("shipments.created")
             .assert_not_called();

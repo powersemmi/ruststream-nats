@@ -3,15 +3,22 @@
 //! stream that refuses a change made from a stale version.
 //!
 //! ```text
-//! docker compose up -d
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! nats() { docker run --rm --network container:ruststream-nats natsio/nats-box nats "$@"; }
 //! nats stream add ORDERS --subjects 'orders.placed' --defaults
 //! nats stream add CONFIRMATIONS --subjects 'confirmations.orders' --defaults
 //! nats stream add ARCHIVE --subjects 'archive.orders' --defaults
 //! nats stream add ACCOUNTS --subjects 'accounts.*' --defaults
-//! cargo run --example guide_publishing_to_streams --features testing -- run
+//! nats stream add DEAD --subjects 'dead.*' --defaults
+//! cargo run --example guide_publishing_to_streams --features testing,ruststream/logging -- run
 //! nats pub orders.placed '{"id":1,"amount_cents":1250}'
 //! ```
 
+use std::error::Error;
+use std::iter::successors;
+use std::time::Duration;
+
+use async_nats::jetstream::context::{PublishError as StreamPublishError, PublishErrorKind};
 use ruststream_nats::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -81,6 +88,18 @@ async fn index(archived: &Archived) -> HandlerOutcome {
 // --8<-- [end:archive]
 
 // --8<-- [start:accounts]
+/// How long a change that did not reach its stream waits before it is tried again.
+const RETRY_DELAY: Duration = Duration::from_secs(30);
+
+/// Whether the stream refused the publish because the subject moved on, rather than the publish
+/// failing for a reason another attempt may not meet.
+fn subject_moved(err: &(dyn Error + 'static)) -> bool {
+    successors(Some(err), |err| (*err).source()).any(|err| {
+        err.downcast_ref::<StreamPublishError>()
+            .is_some_and(|refusal| refusal.kind() == PublishErrorKind::WrongLastSequence)
+    })
+}
+
 /// A change of an account's e-mail, made from the version of the account the client last read:
 /// the stream sequence of its last event, or 0 for an account with no events yet.
 #[derive(Debug, PartialEq, Serialize, Deserialize, Outgoing)]
@@ -117,15 +136,23 @@ async fn change_email(
         .expect_last_subject_sequence(change.version)
         .publish()
         .await;
-    if stored.is_err() {
-        tracing::warn!(
-            change.account,
-            change.version,
-            "change made from a stale version refused"
-        );
-        return HandlerOutcome::drop();
+    match stored {
+        Ok(()) => HandlerOutcome::ack(),
+        Err(err) if subject_moved(&err) => {
+            tracing::warn!(
+                change.account,
+                change.version,
+                "change made from a stale version refused"
+            );
+            HandlerOutcome::drop()
+        }
+        // The command came over Core NATS, so it waits in the service's memory: a process
+        // that exits before the delay is over loses it.
+        Err(err) => {
+            tracing::warn!(change.account, %err, "change not stored, trying again later");
+            HandlerOutcome::retry_after(RETRY_DELAY)
+        }
     }
-    HandlerOutcome::ack()
 }
 // --8<-- [end:accounts]
 
@@ -144,6 +171,10 @@ fn app() -> impl App<State = ()> {
                 )
                 .include(index)
                 .include(change_email)
+                // A change still not stored on its fifth delivery is set aside; a stream over
+                // `dead.*` keeps it, see the retries guide.
+                .max_attempts(nonzero!(5u32))
+                .dead_letter("dead.change-email")
                 .out(
                     History,
                     JetStreamPublish::default().expect_stream("ACCOUNTS"),
@@ -160,7 +191,9 @@ mod tests {
     use ruststream::testing::{Outcome, TestApp};
     use ruststream_nats::prelude::*;
 
-    use super::{Archived, ChangeEmail, Confirmation, EmailChanged, Order, app};
+    use super::{Archived, ChangeEmail, Confirmation, EmailChanged, Order, RETRY_DELAY, app};
+
+    const EMAIL_AT_THE_LIMIT: usize = 1024 * 1024 - 90;
 
     fn order(id: u64) -> Order {
         Order {
@@ -258,6 +291,36 @@ mod tests {
                 },
             ],
         );
+        tb.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_the_server_never_takes_is_dead_lettered() -> Result<(), Box<dyn Error>> {
+        let tb = TestApp::start(app()).await?;
+        // The command fits the server's 1 MiB limit; its event, with the expectation headers,
+        // does not.
+        tb.broker::<NatsBroker>()
+            .message(&ChangeEmail {
+                account: 1,
+                version: 0,
+                email: "e".repeat(EMAIL_AT_THE_LIMIT),
+            })
+            .publish()
+            .await?;
+        for _ in 0..4 {
+            tb.advance(RETRY_DELAY).await?;
+        }
+
+        tb.broker::<NatsBroker>()
+            .subscriber("commands.change-email")
+            .assert_called(5);
+        tb.broker::<NatsBroker>()
+            .published::<ChangeEmail>("dead.change-email")
+            .assert_called_once();
+        tb.broker::<NatsBroker>()
+            .published::<EmailChanged>("accounts.1")
+            .assert_not_called();
         tb.shutdown().await?;
         Ok(())
     }

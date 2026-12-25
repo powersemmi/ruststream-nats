@@ -18,7 +18,7 @@ So the publish costs a round trip to the server, and the handler learns whether 
 A plain [`Publish`](../index.md) to a subject a stream stores is stored too, but the publisher does not learn whether it was.
 The policy can name the stream it expects with [`expect_stream`](./expect-stream.md).
 One message states its own settings with publish steps: a deduplication id with [`message_id`](./message-id.md) and the position it expects the stream at with the [expectations](./expectations.md).
-[`publish_ack`](./publish-ack.md) returns the acknowledgement itself.
+The [`status`](./publish-ack.md) step hands the handler or the hook the acknowledgement itself.
 A reply can be stored in a stream while the rest of the service publishes over Core NATS: each mount site chooses its policy.
 
 ## Example

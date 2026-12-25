@@ -2,8 +2,9 @@
 //! `orders.created`.
 //!
 //! ```text
-//! docker compose up -d
-//! cargo run --example guide_getting_started --features testing -- run
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! nats() { docker run --rm --network container:ruststream-nats natsio/nats-box nats "$@"; }
+//! cargo run --example guide_getting_started --features testing,ruststream/logging -- run
 //! nats pub orders.created '{"id":1,"amount_cents":1250}'
 //! ```
 

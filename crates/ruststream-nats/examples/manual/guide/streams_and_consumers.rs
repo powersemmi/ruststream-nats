@@ -1,9 +1,10 @@
 //! The service of the Streams and consumers guide, written without the macros.
 //!
 //! ```text
-//! docker compose up -d
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! nats() { docker run --rm --network container:ruststream-nats natsio/nats-box nats "$@"; }
 //! nats stream add ORDERS --subjects 'orders.*' --defaults
-//! cargo run --example manual_guide_streams_and_consumers --features testing -- run
+//! cargo run --example manual_guide_streams_and_consumers --features testing,ruststream/logging -- run
 //! nats pub orders.created '{"id":1,"amount_cents":1250}'
 //! ```
 

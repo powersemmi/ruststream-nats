@@ -4,7 +4,9 @@
 //!
 //! ```text
 //! cargo test --example manual_nats_request_reply_responder --features testing
-//! cargo run --example manual_nats_request_reply_responder --features testing -- run
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! nats() { docker run --rm --network container:ruststream-nats natsio/nats-box nats "$@"; }
+//! cargo run --example manual_nats_request_reply_responder --features testing,ruststream/logging -- run
 //! nats request prices.quote '{"item":"lamp"}'
 //! ```
 
@@ -64,7 +66,11 @@ where
             .to(inbox)
             .publish()
             .await
-            .map_err(|_| HandlerOutcome::retry())
+            .map_err(|err| {
+                // Core NATS redelivers nothing, and the requester's timeout ends its wait.
+                tracing::error!(item = %ask.item, %err, "the quote is lost");
+                HandlerOutcome::drop()
+            })
     }
 }
 // --8<-- [end:responder]
@@ -133,6 +139,25 @@ mod tests {
             .assert_called_once()
             .assert_outcome(Outcome::Drop);
         tb.out::<Answers>().assert_not_called();
+        tb.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_inbox_the_client_refuses_drops_the_request() -> Result<(), Box<dyn Error>> {
+        let tb = TestApp::start(app()).await?;
+        let mut request = HeaderMap::new();
+        request.insert("reply-to", "no such inbox");
+        tb.broker::<NatsBroker>()
+            .message(&lamp())
+            .with_headers(request)
+            .publish()
+            .await?;
+
+        tb.broker::<NatsBroker>()
+            .subscriber("prices.quote")
+            .assert_called_once()
+            .assert_outcome(Outcome::Drop);
         tb.shutdown().await?;
         Ok(())
     }

@@ -6,8 +6,9 @@
 //! the subscriptions, and the generated binary understands `run` and `asyncapi gen`.
 //!
 //! ```text
-//! docker run -p 4222:4222 nats -js
-//! cargo run --example nats_core --features testing -- run
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! nats() { docker run --rm --network container:ruststream-nats natsio/nats-box nats "$@"; }
+//! cargo run --example nats_core --features testing,ruststream/logging -- run
 //! nats pub orders.created '{"id":1}'
 //! cargo test --example nats_core --features testing
 //! ```

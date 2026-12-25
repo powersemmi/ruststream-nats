@@ -132,7 +132,7 @@ cargo test
 | `client.queue_subscribe` | [`CoreSubject::queue_group`](../components/subscriptions/queue-group.md)（[Subject、通配符与队列组](subjects-and-queue-groups.md)） |
 | `serde_json::from_slice(&message.payload)` | 处理器的参数类型，由编解码器解码 |
 | `client.publish` | 回复或 `Out` 参数，经由 [`Publish`](../components/publishing/index.md) 策略发送 |
-| `client.request` | `Out<impl RequestReply, _>` 槽位上的 [`request`](../components/request-reply/index.md)（[请求-应答](request-reply.md)） |
+| `client.request` | `Out<impl Requester, _>` 槽位上的 [`.message(..).request()`](../components/request-reply/index.md)（[请求-应答](request-reply.md)） |
 | 在流上调用 `create_consumer` 加一个 `messages()` 循环 | [`JetStreamSubject`](../components/subscriptions/jetstream-subject.md)（[流与消费者](streams-and-consumers.md)） |
 | `message.ack()`、`AckKind::Nak`、`AckKind::Term` | 处理器的结果：`ack`、`retry`、`retry_after`、`drop`（[确认与投递保证](acknowledgement.md)） |
 | `jetstream.publish` 及其确认 | [`JetStreamPublish`](../components/publishing/jetstream-publish/index.md)（[向流发布](publishing-to-streams.md)） |

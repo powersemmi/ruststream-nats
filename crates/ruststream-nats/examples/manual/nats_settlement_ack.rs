@@ -2,9 +2,11 @@
 //! implements `Handle`, and its `Err(outcome)` settles the delivery on the server.
 //!
 //! ```text
-//! nats stream add ORDERS --subjects 'orders.placed' --defaults
 //! cargo test --example manual_nats_settlement_ack --features testing
-//! cargo run --example manual_nats_settlement_ack -- run
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! nats() { docker run --rm --network container:ruststream-nats natsio/nats-box nats "$@"; }
+//! nats stream add ORDERS --subjects 'orders.placed' --defaults
+//! cargo run --example manual_nats_settlement_ack --features testing,ruststream/logging -- run
 //! ```
 
 use std::convert::Infallible;

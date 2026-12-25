@@ -4,7 +4,10 @@
 //!
 //! ```text
 //! cargo test --example manual_nats_settlement_out_retry --features testing
-//! cargo run --example manual_nats_settlement_out_retry -- run
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! nats() { docker run --rm --network container:ruststream-nats natsio/nats-box nats "$@"; }
+//! nats stream add DEAD --subjects 'dead.*' --defaults
+//! cargo run --example manual_nats_settlement_out_retry --features testing,ruststream/logging -- run
 //! nats pub audits.eu '{"id":1,"posted":false}'
 //! ```
 
@@ -50,8 +53,9 @@ fn app() -> impl App {
     RustStream::new(AppInfo::new("audit", "0.1.0")).with_broker(
         NatsBroker::new("nats://localhost:4222"),
         |b| {
-            // The copies go to "audits.retry", which the pattern reads, so they come back here.
-            // The dead-letter subject is outside the pattern, so a spent entry does not.
+            // The copies go to "audits.retry", which the pattern reads, so they come back here. The
+            // dead-letter subject is outside the pattern, so a spent entry does not; a stream over
+            // `dead.*` keeps it, see the retries guide.
             b.include(subscriber(CoreWildcard::new("audits.*"), Audit).build())
                 .max_attempts(nonzero!(3u32))
                 .dead_letter("dead.audits")

@@ -3,9 +3,11 @@
 //!
 //! ```text
 //! cargo test --example manual_nats_subscriptions_durable --features testing
+//! docker compose -f docker-compose.test.yml up -d --wait
 //! NATS_TEST_URL=nats://127.0.0.1:4222 cargo test --example manual_nats_subscriptions_durable --features testing
+//! nats() { docker run --rm --network container:ruststream-nats natsio/nats-box nats "$@"; }
 //! nats stream add INVOICES --subjects 'invoices.*' --defaults
-//! cargo run --example manual_nats_subscriptions_durable --features testing -- run
+//! cargo run --example manual_nats_subscriptions_durable --features testing,ruststream/logging -- run
 //! ```
 
 use std::future::{Future, ready};

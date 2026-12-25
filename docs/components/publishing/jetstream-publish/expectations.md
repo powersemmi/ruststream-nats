@@ -22,12 +22,14 @@ They are publish steps of [`JetStreamPublishSteps`](api:ruststream_nats::JetStre
 A refused publish fails with [`NatsError::JetStream`](api:ruststream_nats::NatsError::JetStream), and nothing is stored.
 This is optimistic concurrency: a writer that read the stream at some position writes only if nobody wrote after it.
 A handler reading a stream knows where its delivery sits through the [`StreamSequence`](../../context/index.md) key, so a write to the subject it read can expect that sequence.
-The publish error wraps the client's error, so a handler that treats a refusal apart from a failed send finds [`NatsError::JetStream`](api:ruststream_nats::NatsError::JetStream) in its source chain.
+The publish error wraps the client's error, so a handler finds `async_nats::jetstream::context::PublishError` in its source chain.
+Its `kind()` tells an expectation that did not hold, `WrongLastSequence` or `WrongLastMessageId`, from an outage or any other refusal.
 As with [`message_id`](./message-id.md), the body imports this crate's prelude and bounds its slot on `JetStreamOptions`.
 
 ## Example
 
 A reservation is confirmed once its cancellation window has passed, and only if nothing was written to the item's subject since; a cancellation in the window makes the stream refuse the confirmation.
+A confirmation that fails for another reason is tried again after a pause, and after five deliveries of the reservation it goes to `dead.stock`.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

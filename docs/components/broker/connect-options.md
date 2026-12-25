@@ -26,7 +26,7 @@ The options a service sets most often:
 | `connection_timeout` | how long the connect at [startup](./startup.md) waits | 5 s |
 | `subscription_capacity` | how many messages a subscription buffers before the client drops them as a slow consumer | 65 536 |
 | `no_echo` | the connection's own publishes skip its own subscriptions | off |
-| `custom_inbox_prefix` | the subject prefix of the inboxes [requests](../request-reply/index.md) are answered on | `_INBOX` |
+| `custom_inbox_prefix` | the subject prefix of the inboxes responses to [requests](../request-reply/index.md) arrive on | `_INBOX` |
 
 Credentials and TLS are options too, on the [Security](./security.md) page.
 

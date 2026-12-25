@@ -1,8 +1,9 @@
 //! The service of the Subjects, wildcards and queue groups guide, written without the macros.
 //!
 //! ```text
-//! docker compose up -d
-//! cargo run --example manual_guide_subjects_and_queue_groups --features testing -- run
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! nats() { docker run --rm --network container:ruststream-nats natsio/nats-box nats "$@"; }
+//! cargo run --example manual_guide_subjects_and_queue_groups --features testing,ruststream/logging -- run
 //! nats pub orders.eu.created '{"id":1,"amount_cents":1250}' -H 'nats-partition-key:c-7'
 //! ```
 
@@ -94,15 +95,17 @@ where
             order: order.body.id,
             amount_cents: order.body.amount_cents,
         };
-        if outs
+        let sent = outs
             .get(Invoices)
             .message(&invoice)
             .with_headers(key)
             .publish()
-            .await
-            .is_err()
-        {
-            return Err(HandlerOutcome::retry());
+            .await;
+        if let Err(err) = sent {
+            // The invoice of this order is lost: Core NATS keeps nothing to deliver again, and a
+            // copy published back to the subject would reach the packers and the audit too.
+            tracing::error!(order.body.id, %err, "the invoice is lost");
+            return Err(HandlerOutcome::drop());
         }
         tracing::info!(order.body.id, customer = %key.customer, "order billed");
         Ok(())
@@ -162,7 +165,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::error::Error;
 
-    use ruststream::testing::TestApp;
+    use ruststream::testing::{Outcome, TestApp};
     use ruststream_nats::prelude::*;
     use serde::Serialize;
 
@@ -186,6 +189,8 @@ mod tests {
     impl MessageInfo for Placed {
         const NAME: &'static str = "Placed";
     }
+
+    const CUSTOMER_AT_THE_LIMIT: usize = 1024 * 1024 - 27 - 34;
 
     async fn place(
         tb: &TestApp<()>,
@@ -271,6 +276,27 @@ mod tests {
         }
         assert_eq!(by_customer["c-1"], [1, 3]);
         assert_eq!(by_customer["c-2"], [2, 4]);
+        tb.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_invoice_over_the_payload_limit_drops_the_order() -> Result<(), Box<dyn Error>> {
+        let tb = TestApp::start(app()).await?;
+        // The order just fits the server's 1 MiB limit; its invoice, three bytes longer, does not.
+        let customer = "c".repeat(CUSTOMER_AT_THE_LIMIT);
+
+        place(&tb, "orders.eu.created", 1, &customer).await?;
+
+        // `pack` acknowledges its copy and `bill` gives its own up.
+        let outcomes = tb
+            .broker::<NatsBroker>()
+            .subscriber("orders.eu.created")
+            .outcomes();
+        assert!(outcomes.contains(&Outcome::Drop), "{outcomes:?}");
+        tb.broker::<NatsBroker>()
+            .published::<Invoice>("invoices.eu")
+            .assert_not_called();
         tb.shutdown().await?;
         Ok(())
     }

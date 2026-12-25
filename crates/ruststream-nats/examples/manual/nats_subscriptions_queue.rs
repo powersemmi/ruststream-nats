@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! cargo test --example manual_nats_subscriptions_queue --features testing
-//! cargo run --example manual_nats_subscriptions_queue --features testing -- run
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! cargo run --example manual_nats_subscriptions_queue --features testing,ruststream/logging -- run
 //! ```
 
 use std::future::{Future, ready};

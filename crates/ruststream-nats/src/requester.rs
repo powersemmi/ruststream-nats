@@ -76,7 +76,10 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 ///             tracing::info!(order.id, quote.price, "priced");
 ///             HandlerOutcome::ack()
 ///         }
-///         Err(_) => HandlerOutcome::retry(),
+///         // Core NATS redelivers nothing, so the runtime publishes a copy of the order after
+///         // the pause; it waits in the service's memory, and a process that exits
+///         // before the pause is over loses it.
+///         Err(_) => HandlerOutcome::retry_after(Duration::from_secs(5)),
 ///     }
 /// }
 ///

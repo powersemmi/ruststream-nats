@@ -3,9 +3,12 @@
 //! slot's publisher with `Requester`.
 //!
 //! ```text
-//! nats stream add ORDERS --subjects 'orders.placed' --defaults
 //! cargo test --example manual_nats_request_reply --features testing
-//! cargo run --example manual_nats_request_reply --features testing -- run
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! nats() { docker run --rm --network container:ruststream-nats natsio/nats-box nats "$@"; }
+//! nats stream add ORDERS --subjects 'orders.placed' --defaults
+//! nats stream add DEAD --subjects 'dead.*' --defaults
+//! cargo run --example manual_nats_request_reply --features testing,ruststream/logging -- run
 //! ```
 
 use std::future::{Future, ready};
@@ -50,12 +53,16 @@ struct Priced {
 }
 
 // --8<-- [start:request]
+/// How long an order waits before it asks for its price again.
+const RETRY_DELAY: Duration = Duration::from_secs(30);
+
 #[derive(OutSlot)]
 #[publishes(PriceRequest, Priced)]
 struct Pricing;
 
 /// Requests the price service for the price of the order's item, then publishes the priced order
-/// through the same slot. No response within two seconds puts the order back in its stream.
+/// through the same slot. An order with no response within two seconds waits on its stream, held
+/// by the server, and is delivered again.
 struct Price;
 
 impl<Entry> Handle<Order, (), Outs<(Entry,)>> for Price
@@ -81,7 +88,7 @@ where
                 tracing::warn!(order.id, %err, "no price");
                 match err {
                     RequestError::Decode(_) => HandlerOutcome::drop(),
-                    _ => HandlerOutcome::retry(),
+                    _ => HandlerOutcome::retry_after(RETRY_DELAY),
                 }
             })?;
         let priced = Priced {
@@ -92,13 +99,13 @@ where
             .message(&priced)
             .publish()
             .await
-            .map_err(|_| HandlerOutcome::retry())
+            .map_err(|_| HandlerOutcome::retry_after(RETRY_DELAY))
     }
 }
 // --8<-- [end:request]
 
-/// The price service: every item costs 2.50 here. `prices.unrouted` takes the response to a message
-/// that names no inbox.
+/// The price service: it has a price for the lamp only, 2.50, and does not respond for anything
+/// else. `prices.unrouted` takes the response to a message that names no inbox.
 struct QuotePrice;
 
 impl Handle<PriceRequest, Quote> for QuotePrice {
@@ -108,8 +115,13 @@ impl Handle<PriceRequest, Quote> for QuotePrice {
         _outs: &(),
         _ctx: &mut Context<'_>,
     ) -> impl Future<Output = Result<Quote, HandlerOutcome>> {
-        tracing::info!(item = %request.item, "quoting");
-        ready(Ok(Quote { cents: 250 }))
+        ready(if request.item == "lamp" {
+            tracing::info!(item = %request.item, "quoting");
+            Ok(Quote { cents: 250 })
+        } else {
+            tracing::info!(item = %request.item, "no price for the item, no response");
+            Err(HandlerOutcome::drop())
+        })
     }
 }
 
@@ -125,6 +137,10 @@ fn app() -> impl App {
                 .build();
             // The request policy pairs into a publisher that sends requests, and publishes too.
             b.include(subscriber(placed, Price).build())
+                // An order still not priced on its fifth delivery is set aside for a person; a
+                // stream over `dead.*` keeps it, see the retries guide.
+                .max_attempts(nonzero!(5u32))
+                .dead_letter("dead.orders")
                 .out(Pricing, Request.timeout(Duration::from_secs(2)))
                 .include(quotes)
                 .out_reply(Publish)
@@ -145,7 +161,7 @@ mod tests {
     use ruststream::testing::TestApp;
     use ruststream_nats::prelude::*;
 
-    use super::{Order, Priced, app};
+    use super::{Order, Priced, RETRY_DELAY, app};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_order_is_priced_by_the_price_service() -> Result<(), Box<dyn Error>> {
@@ -170,6 +186,29 @@ mod tests {
             .subscriber("orders.placed")
             .assert_called_once()
             .settled(HandlerOutcome::ack());
+        tb.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_order_that_is_never_priced_is_dead_lettered() -> Result<(), Box<dyn Error>> {
+        let tb = TestApp::start(app()).await?;
+        let order = Order {
+            id: 5,
+            item: "kite".to_owned(),
+        };
+        tb.broker::<NatsBroker>().message(&order).publish().await?;
+        for _ in 0..4 {
+            tb.advance(RETRY_DELAY).await?;
+        }
+
+        tb.broker::<NatsBroker>()
+            .subscriber("orders.placed")
+            .assert_called(5);
+        tb.broker::<NatsBroker>()
+            .published::<Order>("dead.orders")
+            .assert_called_once()
+            .with(&order);
         tb.shutdown().await?;
         Ok(())
     }

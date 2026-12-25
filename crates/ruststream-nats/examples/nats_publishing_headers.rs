@@ -3,7 +3,9 @@
 //!
 //! ```text
 //! cargo test --example nats_publishing_headers --features testing
-//! cargo run --example nats_publishing_headers -- run
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! nats() { docker run --rm --network container:ruststream-nats natsio/nats-box nats "$@"; }
+//! cargo run --example nats_publishing_headers --features testing,ruststream/logging -- run
 //! nats pub orders.billed '{"id":1,"tenant":"acme"}'
 //! ```
 

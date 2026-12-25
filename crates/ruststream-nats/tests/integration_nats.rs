@@ -1681,3 +1681,53 @@ async fn a_request_keeps_waiting_through_a_reconnect() {
     link.abort();
     direct.shutdown().await.expect("shutdown");
 }
+
+// While the client reconnects nothing empties its queue of commands. A request that finds the
+// queue full ends with its own time, not with the outage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_the_client_cannot_queue_ends_with_its_time() {
+    let Some(direct) = connected_or_skip().await else {
+        return;
+    };
+    let url = nats_url().expect("connected above");
+    let server = url.trim_start_matches("nats://").to_owned();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = format!("nats://{}", listener.local_addr().expect("an address"));
+    let options = async_nats::ConnectOptions::new().client_capacity(1);
+    let (connected, link) = tokio::join!(
+        NatsBroker::new(address).with_options(options).connect(),
+        relay_next(&listener, server.clone())
+    );
+    let connected = connected.expect("connect through the relay");
+    let requester = connected.publisher(NatsRequest);
+
+    // The client connects again and gets no greeting, so it stays disconnected.
+    link.abort();
+    let again = next_client(&listener).await;
+
+    let ping = request(b"ping");
+    let sent = timeout(
+        WAIT,
+        requester
+            .message(&ping)
+            .to(unique_subject("queue"))
+            .timeout(Duration::from_millis(200))
+            .request()
+            .response(),
+    )
+    .await
+    .expect("the time of the request bounds the sending too");
+    let err = sent.expect_err("nothing was sent");
+    let RequestError::NotSent(err) = err else {
+        panic!("the request never left, got {err}");
+    };
+    assert!(
+        matches!(refusal(&err), NatsError::RequestTimeout),
+        "got {err}"
+    );
+
+    let link = relay(again, server);
+    connected.shutdown().await.expect("shutdown");
+    link.abort();
+    direct.shutdown().await.expect("shutdown");
+}

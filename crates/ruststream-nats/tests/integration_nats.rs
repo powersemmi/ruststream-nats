@@ -25,10 +25,11 @@ use std::time::{Duration, Instant};
 
 use async_nats::jetstream::stream::Config as StreamConfig;
 use futures::{Stream, StreamExt};
+use ruststream::runtime::PublishExt;
 use ruststream::{
     AckError, Broker, BuildContext, ConnectedBroker, DescribeServer, Field, HeaderMap,
-    IncomingMessage, OutgoingMessage, Partitioned, Publisher, RequestReply, RetryDeclaration,
-    Settle, Subscribe, Subscriber, SubscriptionSource, nonzero,
+    IncomingMessage, OutgoingMessage, Partitioned, RequestReply, RetryDeclaration, Settle,
+    Subscribe, Subscriber, SubscriptionSource, nonzero,
 };
 use ruststream_nats::context::{JetStreamContext, keys};
 use ruststream_nats::{
@@ -38,6 +39,7 @@ use ruststream_nats::{
 use tokio::time::timeout;
 
 use crate::live;
+use crate::raw::{raw, refusal, store, store_with};
 
 const WAIT: Duration = Duration::from_secs(2);
 /// How long a drain waits for one more delivery before calling the stream quiet. Short, because
@@ -138,7 +140,9 @@ impl JetStreamFixture {
     async fn publish(&self, payload: &[u8]) {
         self.connected
             .publisher(NatsPublish)
-            .publish(OutgoingMessage::new(self.subject.as_str(), payload), None)
+            .message(&raw(payload))
+            .to(&self.subject)
+            .publish()
             .await
             .expect("publish failed");
     }
@@ -174,32 +178,34 @@ async fn the_stream_checks_the_expectations_a_publish_states() {
         return;
     };
 
-    let ack = fx
-        .connected
-        .publisher(JetStreamPublish::default().expect_stream(fx.stream.clone()))
-        .publish_ack(OutgoingMessage::new(fx.subject.as_str(), b"first"), None)
-        .await
-        .expect("a met expectation is accepted");
+    let ack = store(
+        &fx.connected
+            .publisher(JetStreamPublish::default().expect_stream(fx.stream.clone())),
+        &fx.subject,
+        b"first",
+        JetStreamOptions::default(),
+    )
+    .await
+    .expect("a met expectation is accepted");
     assert_eq!(ack.stream, fx.stream);
     assert_eq!(ack.sequence, 1, "the first message takes sequence 1");
 
     // The optimistic-concurrency chain, broken: the stream is at sequence 1, so a writer that
     // believes it is at 99 must be refused rather than appended after. The expectation belongs to
     // this one message, so it rides the publish rather than the publisher.
-    let err = fx
-        .connected
-        .publisher(JetStreamPublish::default())
-        .publish_ack(
-            OutgoingMessage::new(fx.subject.as_str(), b"stale"),
-            Some(&JetStreamOptions {
-                expect_last_sequence: Some(99),
-                ..JetStreamOptions::default()
-            }),
-        )
-        .await
-        .expect_err("a violated expectation must be refused");
+    let err = store(
+        &fx.connected.publisher(JetStreamPublish::default()),
+        &fx.subject,
+        b"stale",
+        JetStreamOptions {
+            expect_last_sequence: Some(99),
+            ..JetStreamOptions::default()
+        },
+    )
+    .await
+    .expect_err("a violated expectation must be refused");
     assert!(
-        matches!(err.error(), NatsError::JetStream(_)),
+        matches!(refusal(&err), NatsError::JetStream(_)),
         "the stream's refusal must surface as a JetStream error, got: {err}",
     );
 
@@ -221,21 +227,13 @@ async fn a_repeated_message_id_is_stored_once_inside_the_deduplication_window() 
         ..JetStreamOptions::default()
     };
 
-    let first = publisher
-        .publish_ack(
-            OutgoingMessage::new(fx.subject.as_str(), b"order 7"),
-            Some(&tagged),
-        )
+    let first = store(&publisher, &fx.subject, b"order 7", tagged.clone())
         .await
         .expect("the first publish is accepted");
     assert!(!first.duplicate, "nothing has carried this id yet");
     assert_eq!(first.sequence, 1);
 
-    let repeat = publisher
-        .publish_ack(
-            OutgoingMessage::new(fx.subject.as_str(), b"order 7 again"),
-            Some(&tagged),
-        )
+    let repeat = store(&publisher, &fx.subject, b"order 7 again", tagged.clone())
         .await
         .expect("a duplicate is acknowledged rather than refused");
     assert!(
@@ -254,16 +252,17 @@ async fn a_repeated_message_id_is_stored_once_inside_the_deduplication_window() 
 
     // Another id is another message, which is what keeps the assertion above about the id rather
     // than about the payload.
-    let other = publisher
-        .publish_ack(
-            OutgoingMessage::new(fx.subject.as_str(), b"order 8"),
-            Some(&JetStreamOptions {
-                message_id: Some("order-8".into()),
-                ..JetStreamOptions::default()
-            }),
-        )
-        .await
-        .expect("a fresh id is accepted");
+    let other = store(
+        &publisher,
+        &fx.subject,
+        b"order 8",
+        JetStreamOptions {
+            message_id: Some("order-8".into()),
+            ..JetStreamOptions::default()
+        },
+    )
+    .await
+    .expect("a fresh id is accepted");
     assert!(!other.duplicate);
     assert_eq!(fx.stream_messages().await, 2);
 
@@ -280,36 +279,42 @@ async fn an_expected_subject_sequence_is_checked_against_the_subject() {
     };
     let publisher = fx.connected.publisher(JetStreamPublish::default());
 
-    publisher
-        .publish_ack(OutgoingMessage::new(fx.subject.as_str(), b"first"), None)
-        .await
-        .expect("the opening publish states nothing");
+    store(
+        &publisher,
+        &fx.subject,
+        b"first",
+        JetStreamOptions::default(),
+    )
+    .await
+    .expect("the opening publish states nothing");
 
-    let ack = publisher
-        .publish_ack(
-            OutgoingMessage::new(fx.subject.as_str(), b"second"),
-            Some(&JetStreamOptions {
-                expect_last_subject_sequence: Some(1),
-                ..JetStreamOptions::default()
-            }),
-        )
-        .await
-        .expect("the subject is where the writer believes it is");
+    let ack = store(
+        &publisher,
+        &fx.subject,
+        b"second",
+        JetStreamOptions {
+            expect_last_subject_sequence: Some(1),
+            ..JetStreamOptions::default()
+        },
+    )
+    .await
+    .expect("the subject is where the writer believes it is");
     assert_eq!(ack.sequence, 2);
 
     // The subject has moved to 2, so the same expectation is now stale.
-    let err = publisher
-        .publish_ack(
-            OutgoingMessage::new(fx.subject.as_str(), b"stale"),
-            Some(&JetStreamOptions {
-                expect_last_subject_sequence: Some(1),
-                ..JetStreamOptions::default()
-            }),
-        )
-        .await
-        .expect_err("a stale subject sequence must be refused");
+    let err = store(
+        &publisher,
+        &fx.subject,
+        b"stale",
+        JetStreamOptions {
+            expect_last_subject_sequence: Some(1),
+            ..JetStreamOptions::default()
+        },
+    )
+    .await
+    .expect_err("a stale subject sequence must be refused");
     assert!(
-        matches!(err.error(), NatsError::JetStream(_)),
+        matches!(refusal(&err), NatsError::JetStream(_)),
         "the stream's refusal must surface as a JetStream error, got: {err}",
     );
     assert_eq!(
@@ -328,43 +333,46 @@ async fn an_expected_last_message_id_is_checked_against_the_stream() {
     };
     let publisher = fx.connected.publisher(JetStreamPublish::default());
 
-    publisher
-        .publish_ack(
-            OutgoingMessage::new(fx.subject.as_str(), b"first"),
-            Some(&JetStreamOptions {
-                message_id: Some("id-1".into()),
-                ..JetStreamOptions::default()
-            }),
-        )
-        .await
-        .expect("the opening publish only tags itself");
+    store(
+        &publisher,
+        &fx.subject,
+        b"first",
+        JetStreamOptions {
+            message_id: Some("id-1".into()),
+            ..JetStreamOptions::default()
+        },
+    )
+    .await
+    .expect("the opening publish only tags itself");
 
-    publisher
-        .publish_ack(
-            OutgoingMessage::new(fx.subject.as_str(), b"second"),
-            Some(&JetStreamOptions {
-                message_id: Some("id-2".into()),
-                expect_last_message_id: Some("id-1".into()),
-                ..JetStreamOptions::default()
-            }),
-        )
-        .await
-        .expect("the chain holds, so the message is appended");
+    store(
+        &publisher,
+        &fx.subject,
+        b"second",
+        JetStreamOptions {
+            message_id: Some("id-2".into()),
+            expect_last_message_id: Some("id-1".into()),
+            ..JetStreamOptions::default()
+        },
+    )
+    .await
+    .expect("the chain holds, so the message is appended");
 
     // `id-1` is no longer the last id, so a writer still chaining off it must be refused.
-    let err = publisher
-        .publish_ack(
-            OutgoingMessage::new(fx.subject.as_str(), b"stale"),
-            Some(&JetStreamOptions {
-                message_id: Some("id-3".into()),
-                expect_last_message_id: Some("id-1".into()),
-                ..JetStreamOptions::default()
-            }),
-        )
-        .await
-        .expect_err("a stale last message id must be refused");
+    let err = store(
+        &publisher,
+        &fx.subject,
+        b"stale",
+        JetStreamOptions {
+            message_id: Some("id-3".into()),
+            expect_last_message_id: Some("id-1".into()),
+            ..JetStreamOptions::default()
+        },
+    )
+    .await
+    .expect_err("a stale last message id must be refused");
     assert!(
-        matches!(err.error(), NatsError::JetStream(_)),
+        matches!(refusal(&err), NatsError::JetStream(_)),
         "the stream's refusal must surface as a JetStream error, got: {err}",
     );
     assert_eq!(
@@ -384,24 +392,28 @@ async fn a_publisher_requiring_another_stream_is_refused() {
         return;
     };
 
-    fx.connected
-        .publisher(JetStreamPublish::default().expect_stream(fx.stream.clone()))
-        .publish_ack(OutgoingMessage::new(fx.subject.as_str(), b"routed"), None)
-        .await
-        .expect("the stream that serves the subject accepts the publish");
+    store(
+        &fx.connected
+            .publisher(JetStreamPublish::default().expect_stream(fx.stream.clone())),
+        &fx.subject,
+        b"routed",
+        JetStreamOptions::default(),
+    )
+    .await
+    .expect("the stream that serves the subject accepts the publish");
 
     let elsewhere = format!("{}_ELSEWHERE", fx.stream);
-    let err = fx
-        .connected
-        .publisher(JetStreamPublish::default().expect_stream(elsewhere))
-        .publish_ack(
-            OutgoingMessage::new(fx.subject.as_str(), b"misrouted"),
-            None,
-        )
-        .await
-        .expect_err("a subject served by another stream must be refused");
+    let err = store(
+        &fx.connected
+            .publisher(JetStreamPublish::default().expect_stream(elsewhere)),
+        &fx.subject,
+        b"misrouted",
+        JetStreamOptions::default(),
+    )
+    .await
+    .expect_err("a subject served by another stream must be refused");
     assert!(
-        matches!(err.error(), NatsError::JetStream(_)),
+        matches!(refusal(&err), NatsError::JetStream(_)),
         "the stream's refusal must surface as a JetStream error, got: {err}",
     );
     assert_eq!(
@@ -564,7 +576,9 @@ async fn a_queue_group_splits_the_work_across_its_members() {
     let publisher = connected.publisher(NatsPublish);
     for payload in [b"1".as_slice(), b"2"] {
         publisher
-            .publish(OutgoingMessage::new(subject.as_str(), payload), None)
+            .message(&raw(payload))
+            .to(&subject)
+            .publish()
             .await
             .expect("publish failed");
     }
@@ -621,7 +635,9 @@ async fn one_queue_group_name_is_one_group_across_subjects() {
     let subject = format!("{prefix}.created");
     for payload in [b"1".as_slice(), b"2", b"3", b"4"] {
         publisher
-            .publish(OutgoingMessage::new(subject.as_str(), payload), None)
+            .message(&raw(payload))
+            .to(&subject)
+            .publish()
             .await
             .expect("publish failed");
     }
@@ -659,10 +675,9 @@ async fn a_core_delivery_reports_that_it_cannot_be_acknowledged() {
         .expect("subscribe failed");
     connected
         .publisher(NatsPublish)
-        .publish(
-            OutgoingMessage::new(subject.as_str(), b"fire-and-forget"),
-            None,
-        )
+        .message(&raw(b"fire-and-forget"))
+        .to(&subject)
+        .publish()
         .await
         .expect("publish failed");
 
@@ -685,12 +700,16 @@ async fn a_core_delivery_reports_that_it_cannot_be_acknowledged() {
     // acknowledgements too, and a transport without one must decline rather than pretend.
     connected
         .publisher(NatsPublish)
-        .publish(OutgoingMessage::new(subject.as_str(), b"requeue me"), None)
+        .message(&raw(b"requeue me"))
+        .to(&subject)
+        .publish()
         .await
         .expect("publish failed");
     connected
         .publisher(NatsPublish)
-        .publish(OutgoingMessage::new(subject.as_str(), b"reject me"), None)
+        .message(&raw(b"reject me"))
+        .to(&subject)
+        .publish()
         .await
         .expect("publish failed");
     {
@@ -735,7 +754,9 @@ async fn a_request_carries_its_reply_inbox_as_the_reply_to_header() {
             .expect("the request must carry its inbox as the reply-to header")
             .to_owned();
         publisher
-            .publish(OutgoingMessage::new(reply_to.as_str(), b"pong"), None)
+            .message(&raw(b"pong"))
+            .to(&reply_to)
+            .publish()
             .await
             .expect("reply failed");
     };
@@ -786,11 +807,13 @@ async fn publisher_errors_after_shutdown() {
     connected.shutdown().await.expect("shutdown failed");
 
     let err = publisher
-        .publish(OutgoingMessage::new(subject.as_str(), b"too late"), None)
+        .message(&raw(b"too late"))
+        .to(&subject)
+        .publish()
         .await
         .expect_err("publishing through a closed connection must fail");
     assert!(
-        matches!(err.error(), NatsError::Closed { subject: reported } if reported == &subject),
+        matches!(refusal(&err), NatsError::Closed { subject: reported } if reported == &subject),
         "the error must name the subject it could not reach, got: {err}",
     );
 }
@@ -813,10 +836,10 @@ async fn a_live_delivery_carries_the_partition_key_header() {
     headers.insert(PARTITION_KEY_HEADER, "tenant-abc");
     connected
         .publisher(NatsPublish)
-        .publish(
-            OutgoingMessage::new(subject.as_str(), b"keyed").with_headers(headers),
-            None,
-        )
+        .message(&raw(b"keyed"))
+        .to(&subject)
+        .with_headers(headers)
+        .publish()
         .await
         .expect("publish failed");
 
@@ -850,7 +873,9 @@ async fn core_stream_can_be_reentered() {
     let publisher = connected.publisher(NatsPublish);
 
     publisher
-        .publish(OutgoingMessage::new(subject.as_str(), b"one"), None)
+        .message(&raw(b"one"))
+        .to(&subject)
+        .publish()
         .await
         .expect("publish failed");
     {
@@ -859,7 +884,9 @@ async fn core_stream_can_be_reentered() {
     }
 
     publisher
-        .publish(OutgoingMessage::new(subject.as_str(), b"two"), None)
+        .message(&raw(b"two"))
+        .to(&subject)
+        .publish()
         .await
         .expect("publish failed");
     {
@@ -969,7 +996,9 @@ async fn a_pattern_reads_every_subject_it_matches_and_no_other() {
         (format!("{base}x.one"), b"elsewhere"),
     ] {
         publisher
-            .publish(OutgoingMessage::new(subject.as_str(), payload), None)
+            .message(&raw(payload))
+            .to(&subject)
+            .publish()
             .await
             .expect("publish failed");
     }
@@ -1005,7 +1034,9 @@ async fn the_closed_broker_reports_what_the_connection_carried() {
         .expect("subscribe failed");
     connected
         .publisher(NatsPublish)
-        .publish(OutgoingMessage::new(subject.as_str(), b"counted"), None)
+        .message(&raw(b"counted"))
+        .to(&subject)
+        .publish()
         .await
         .expect("publish failed");
     {
@@ -1060,10 +1091,10 @@ async fn a_header_the_protocol_cannot_carry_fails_the_publish() {
         let mut headers = HeaderMap::new();
         headers.insert(name, value);
         let err = publisher
-            .publish(
-                OutgoingMessage::new(subject.as_str(), b"unsendable").with_headers(headers),
-                None,
-            )
+            .message(&raw(b"unsendable"))
+            .to(&subject)
+            .with_headers(headers)
+            .publish()
             .await
             .expect_err("a header with no wire form must fail the publish");
         let message = err.to_string();
@@ -1086,10 +1117,10 @@ async fn a_header_the_protocol_cannot_carry_fails_the_publish() {
     let mut headers = HeaderMap::new();
     headers.insert("x-note", "one line");
     publisher
-        .publish(
-            OutgoingMessage::new(subject.as_str(), b"sendable").with_headers(headers),
-            None,
-        )
+        .message(&raw(b"sendable"))
+        .to(&subject)
+        .with_headers(headers)
+        .publish()
         .await
         .expect("a text header is what NATS carries");
     {
@@ -1125,13 +1156,15 @@ async fn a_jetstream_message_carries_its_application_headers_beside_the_protocol
         ..JetStreamOptions::default()
     };
     let publisher = fx.connected.publisher(JetStreamPublish::default());
-    publisher
-        .publish_ack(
-            OutgoingMessage::new(fx.subject.as_str(), b"tagged").with_headers(headers.clone()),
-            Some(&tagged),
-        )
-        .await
-        .expect("publish failed");
+    store_with(
+        &publisher,
+        &fx.subject,
+        b"tagged",
+        headers.clone(),
+        tagged.clone(),
+    )
+    .await
+    .expect("publish failed");
 
     {
         let mut stream = std::pin::pin!(consumer.stream());
@@ -1147,13 +1180,15 @@ async fn a_jetstream_message_carries_its_application_headers_beside_the_protocol
 
     // The deduplication id went out as a protocol field rather than being overwritten by the
     // application's map, so the stream recognises the repeat.
-    let repeat = publisher
-        .publish_ack(
-            OutgoingMessage::new(fx.subject.as_str(), b"tagged again").with_headers(headers),
-            Some(&tagged),
-        )
-        .await
-        .expect("a duplicate is acknowledged");
+    let repeat = store_with(
+        &publisher,
+        &fx.subject,
+        b"tagged again",
+        headers,
+        tagged.clone(),
+    )
+    .await
+    .expect("a duplicate is acknowledged");
     assert!(
         repeat.duplicate,
         "the protocol header survived the application's headers",
@@ -1169,6 +1204,7 @@ async fn a_jetstream_message_carries_its_application_headers_beside_the_protocol
 // named, the sequence the publish acknowledgement returned, and the count of what is still
 // waiting. The same keys on a core delivery read nothing, which is what lets one handler mount on
 // both models.
+#[allow(clippy::too_many_lines)] // one delivery sequence, read key by key
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_jetstream_delivery_carries_the_metadata_every_context_key_reads() {
     let Some(fx) = JetStreamFixture::open("metadata").await else {
@@ -1184,11 +1220,14 @@ async fn a_jetstream_delivery_carries_the_metadata_every_context_key_reads() {
     let publisher = fx.connected.publisher(JetStreamPublish::default());
     let mut sequences = Vec::new();
     for payload in [b"one".as_slice(), b"two", b"three"] {
-        let ack = publisher
-            .publish_ack(OutgoingMessage::new(fx.subject.as_str(), payload), None)
-            .await
-            .expect("publish failed");
-        sequences.push(ack.sequence);
+        let ack = store(
+            &publisher,
+            &fx.subject,
+            payload,
+            JetStreamOptions::default(),
+        )
+        .await;
+        sequences.push(ack.expect("publish failed").sequence);
     }
 
     {
@@ -1226,10 +1265,14 @@ async fn a_jetstream_delivery_carries_the_metadata_every_context_key_reads() {
         // A redelivery moves the consumer's own counters and leaves the stream's alone, which is
         // what tells the two sequences apart. Nothing else is waiting by now, so the redelivery is
         // the next delivery.
-        let ack = publisher
-            .publish_ack(OutgoingMessage::new(fx.subject.as_str(), b"four"), None)
-            .await
-            .expect("publish failed");
+        let ack = store(
+            &publisher,
+            &fx.subject,
+            b"four",
+            JetStreamOptions::default(),
+        )
+        .await
+        .expect("publish failed");
         let fourth = next_delivery(&mut stream, WAIT).await;
         let cx = JetStreamContext::build(&fourth);
         assert_eq!(keys::STREAM_SEQUENCE.get(&cx), Some(ack.sequence));
@@ -1258,7 +1301,9 @@ async fn a_jetstream_delivery_carries_the_metadata_every_context_key_reads() {
         .expect("subscribe failed");
     fx.connected
         .publisher(NatsPublish)
-        .publish(OutgoingMessage::new(core_subject.as_str(), b"plain"), None)
+        .message(&raw(b"plain"))
+        .to(&core_subject)
+        .publish()
         .await
         .expect("publish failed");
     {
@@ -1306,7 +1351,9 @@ async fn a_bare_name_opens_a_subscription_and_takes_a_retry_declaration() {
         .expect("a bare name opens a core subscription");
     connected
         .publisher(NatsPublish)
-        .publish(OutgoingMessage::new(subject.as_str(), b"by name"), None)
+        .message(&raw(b"by name"))
+        .to(&subject)
+        .publish()
         .await
         .expect("publish failed");
 

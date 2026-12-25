@@ -14,3 +14,4 @@ mod integration_nats_retry;
 mod lent;
 mod prelude_names;
 mod publish_allocations;
+mod raw;

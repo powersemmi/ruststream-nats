@@ -15,7 +15,7 @@
 
 use std::io;
 
-use ruststream::OutgoingMessage;
+use ruststream::runtime::PublishExt;
 use ruststream_nats::JetStreamPublisher;
 use ruststream_nats::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -80,17 +80,20 @@ async fn archive(
 // --8<-- [start:publish_ack]
 /// Seeds the first order and reports where the stream stored it.
 async fn seed(orders: JetStreamPublisher) -> io::Result<()> {
-    let ack = orders
-        .publish_ack(OutgoingMessage::new("orders.created", br#"{"id":1}"#), None)
+    orders
+        .message(&Order { id: 1 })
+        .to("orders.created")
+        .status(|stored| {
+            tracing::info!(
+                stream = %stored.stream,
+                sequence = stored.sequence,
+                duplicate = stored.duplicate,
+                "first order stored",
+            );
+        })
+        .publish()
         .await
-        .map_err(io::Error::other)?;
-    tracing::info!(
-        stream = %ack.stream,
-        sequence = ack.sequence,
-        duplicate = ack.duplicate,
-        "first order stored",
-    );
-    Ok(())
+        .map_err(io::Error::other)
 }
 // --8<-- [end:publish_ack]
 

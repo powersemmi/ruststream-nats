@@ -410,17 +410,26 @@ impl ConnectedNatsBroker {
     /// ```no_run
     /// use std::error::Error;
     ///
-    /// use ruststream::{Broker, ConnectedBroker, OutgoingMessage};
-    /// use ruststream_nats::{JetStreamPublish, NatsBroker};
+    /// use ruststream::runtime::PublishExt;
+    /// use ruststream::{Broker, ConnectedBroker, Outgoing};
+    /// use ruststream_nats::{JetStreamPublish, JetStreamPublishSteps, NatsBroker};
+    /// use serde::Serialize;
+    ///
+    /// #[derive(Serialize, Outgoing)]
+    /// #[outgoing(name = "orders.created")]
+    /// struct Created {
+    ///     id: u64,
+    /// }
     ///
     /// // A one-off backfill: replay one order into the stream, outside any service.
     /// # async fn run() -> Result<(), Box<dyn Error>> {
     /// let connected = NatsBroker::new("nats://localhost:4222").connect().await?;
     /// let orders = connected.publisher(JetStreamPublish::default().expect_stream("ORDERS"));
-    /// let ack = orders
-    ///     .publish_ack(OutgoingMessage::new("orders.created", br#"{"id":7}"#), None)
+    /// orders
+    ///     .message(&Created { id: 7 })
+    ///     .status(|stored| tracing::info!(stream = %stored.stream, stored.sequence, "replayed"))
+    ///     .publish()
     ///     .await?;
-    /// tracing::info!(stream = %ack.stream, ack.sequence, "replayed");
     /// connected.shutdown().await?;
     /// # Ok(())
     /// # }

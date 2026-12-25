@@ -86,9 +86,9 @@ use async_nats::jetstream::{Context as JetStreamContext, new as jetstream};
 use async_nats::{Client, ConnectOptions, Subject};
 use bytes::Bytes;
 use futures::StreamExt;
-use ruststream::runtime::RunningApp;
+use ruststream::runtime::{PublishExt, RunningApp};
 use ruststream::{
-    AckError, Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Settle, Subscriber,
+    AckError, Broker, ConnectedBroker, IncomingMessage, Outgoing, Serialized, Settle, Subscriber,
 };
 use ruststream_nats::prelude::*;
 use ruststream_nats::{ConnectedNatsBroker, NatsPublish, NatsPublisher, NatsSubscriber};
@@ -372,9 +372,15 @@ impl Feed for Client {
     }
 }
 
+/// A body as the run built it, published as it is.
+#[derive(Outgoing, Serialized)]
+struct Body(Bytes);
+
 impl Feed for NatsPublisher {
     async fn send(&self, subject: &Subject, body: &Bytes) {
-        self.publish(OutgoingMessage::new(subject.as_str(), body), None)
+        self.message(&Body(body.clone()))
+            .to(subject.as_str())
+            .publish()
             .await
             .expect("the server accepts the publish");
     }

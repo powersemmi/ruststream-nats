@@ -19,14 +19,15 @@ use std::time::Duration;
 use async_nats::jetstream::consumer::Info as ConsumerInfo;
 use async_nats::jetstream::stream::Config as StreamConfig;
 use futures::{Stream, StreamExt};
-use ruststream::runtime::RETRY_COUNT_HEADER;
-use ruststream::{ConnectedBroker, OutgoingMessage, Subscriber};
+use ruststream::runtime::{PublishExt, RETRY_COUNT_HEADER};
+use ruststream::{ConnectedBroker, Subscriber};
 use ruststream_nats::prelude::*;
 use ruststream_nats::{ConnectedNatsBroker, NatsError, NatsMessage};
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
 use crate::live;
+use crate::raw::raw;
 
 /// How long a delivery that is expected may take to arrive.
 const WAIT: Duration = Duration::from_secs(10);
@@ -122,7 +123,9 @@ impl Observer {
         let payload = serde_json::to_vec(order).expect("an order encodes");
         self.connected
             .publisher(Publish)
-            .publish(OutgoingMessage::new(subject, &payload), None)
+            .message(&raw(&payload))
+            .to(subject)
+            .publish()
             .await
             .expect("publish failed");
     }

@@ -17,10 +17,8 @@ use std::time::{Duration, Instant};
 use async_nats::jetstream::consumer::Info as ConsumerInfo;
 use async_nats::jetstream::stream::Config as StreamConfig;
 use futures::{Stream, StreamExt};
-use ruststream::{
-    Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Settle, Subscriber,
-    nonzero,
-};
+use ruststream::runtime::PublishExt;
+use ruststream::{Broker, ConnectedBroker, IncomingMessage, Settle, Subscriber, nonzero};
 use ruststream_nats::{
     ConnectedNatsBroker, DeliverPolicy, JetStreamSubject, NatsBroker, NatsError, NatsMessage,
     NatsPublish, NonZeroDuration,
@@ -30,6 +28,7 @@ use tokio::task::block_in_place;
 use tokio::time::timeout;
 
 use crate::live;
+use crate::raw::raw;
 
 /// How long a delivery that is expected may take to arrive.
 const WAIT: Duration = Duration::from_secs(5);
@@ -101,10 +100,9 @@ impl JetStreamFixture {
     async fn publish(&self, leaf: &str, payload: &[u8]) {
         self.connected
             .publisher(NatsPublish)
-            .publish(
-                OutgoingMessage::new(self.subject(leaf).as_str(), payload),
-                None,
-            )
+            .message(&raw(payload))
+            .to(self.subject(leaf))
+            .publish()
             .await
             .expect("publish failed");
     }

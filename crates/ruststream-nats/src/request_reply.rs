@@ -8,7 +8,9 @@
 
 use async_nats::Request;
 use bytes::BytesMut;
-use ruststream::{OutgoingMessage, PublishMessageError, RequestReply};
+#[allow(deprecated)] // the deprecated trait is the subject
+use ruststream::RequestReply;
+use ruststream::{OutgoingMessage, PublishMessageError};
 use std::time::Duration;
 
 use crate::{
@@ -19,6 +21,7 @@ use crate::{
     publisher::{NatsPublisher, client_for},
 };
 
+#[allow(deprecated)] // the deprecated trait is the subject
 impl RequestReply for NatsPublisher {
     type Reply = NatsMessage;
 

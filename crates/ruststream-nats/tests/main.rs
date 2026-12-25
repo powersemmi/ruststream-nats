@@ -5,6 +5,7 @@ mod live;
 mod asyncapi_nats;
 mod both_modes;
 mod conformance_nats;
+mod fixtures;
 mod handlers;
 mod in_process_nats;
 mod integration_nats;

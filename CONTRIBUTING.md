@@ -52,8 +52,8 @@ just ci             # check and test, plus codespell, cargo deny and zizmor
 ```
 
 `just test` runs the suite in process; the live tests skip themselves there. `just test-brokers`
-starts the Compose stand, runs the whole suite against it with the live tests required, and stops
-the stand.
+starts the Compose stand, runs the whole suite against it with the live tests required, runs the
+live tests again without the `testing` feature, the build a service ships, and stops the stand.
 
 The `nats` and `nats-js` scaffolds under `templates/` are rendered and compiled against this
 branch by CI's lint job whenever they or the crate change. `cargo generate --path templates/nats

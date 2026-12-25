@@ -144,6 +144,7 @@ fn main() -> ExitCode {
 mod tests {
     use std::error::Error;
 
+    use futures::future::join_all;
     use ruststream::testing::TestApp;
     use ruststream_nats::prelude::*;
 
@@ -223,8 +224,9 @@ mod tests {
     async fn paid_orders_are_reconciled_in_batches() -> Result<(), Box<dyn Error>> {
         let tb = TestApp::start(app()).await?;
 
-        for id in 4..7 {
-            publish(&tb, "orders.paid", id).await?;
+        // Published together, so the three wait for the handler at once.
+        for published in join_all((4..7).map(|id| publish(&tb, "orders.paid", id))).await {
+            published?;
         }
 
         let nats = tb.broker::<NatsBroker>();
@@ -236,7 +238,9 @@ mod tests {
             .map(|order| order.id)
             .collect();
         assert_eq!(ids, [4, 5, 6]);
-        reconciled.settled(HandlerOutcome::ack());
+        reconciled
+            .assert_batch_sizes(&[3])
+            .settled(HandlerOutcome::ack());
         tb.broker::<NatsBroker>()
             .subscriber("orders.created")
             .assert_not_called();

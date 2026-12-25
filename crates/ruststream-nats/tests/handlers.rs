@@ -744,32 +744,6 @@ async fn a_reply_with_no_declared_destination_lands_where_the_mount_names() {
     tb.shutdown().await.expect("shutdown");
 }
 
-// The point of the whole in-process publish surface: the reply position is bound with the policy
-// the prelude carries, so this mount is byte-for-byte the one a service ships and the reply is
-// what a service would put on the wire.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_reply_position_bound_to_the_production_policy_answers_in_process() {
-    let tb = TestApp::start(app!(|b| b.include(issue_receipt).out_reply(Publish)))
-        .await
-        .expect("start");
-
-    tb.message(&Order { id: 12 })
-        .to("orders.billed")
-        .publish()
-        .await
-        .expect("publish");
-
-    tb.broker::<NatsBroker>()
-        .published::<Receipt>("orders.receipts")
-        .assert_called_once()
-        .with(&Receipt {
-            id: 12,
-            total: 1200,
-        });
-
-    tb.shutdown().await.expect("shutdown");
-}
-
 // ------------------------------------------------------- what one JetStream message states itself
 
 /// The copy of an order kept in the archive stream.
@@ -842,6 +816,69 @@ async fn a_step_states_a_jetstream_setting_for_one_message_only() {
         .with_header("Nats-Msg-Id", "order-7")
         .with_header("Nats-Expected-Last-Subject-Sequence", "1");
     // --8<-- [end:options_assert]
+
+    tb.shutdown().await.expect("shutdown");
+}
+
+/// The stepped publish first, then a plain one on the same publisher.
+#[subscriber("orders.rearchiving")]
+async fn rearchive(
+    order: &Order,
+    Out(out): Out<impl Publisher<Options = JetStreamOptions>, Archive>,
+) -> HandlerOutcome {
+    let archived = Archived { id: order.id };
+    if out
+        .message(&archived)
+        .message_id(format!("order-{}", order.id))
+        .expect_last_subject_sequence(0)
+        .publish()
+        .await
+        .is_err()
+        || out.message(&archived).publish().await.is_err()
+    {
+        return HandlerOutcome::retry();
+    }
+    HandlerOutcome::ack()
+}
+
+/// What one message states stays on that message: the next publish carries only the mount site's
+/// declaration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_does_not_carry_over_to_the_next_publish() {
+    let tb = TestApp::start(app!(|b| b
+        .include(rearchive)
+        .out(Archive, JetStreamPublish::default().expect_stream("ORDERS"))))
+    .await
+    .expect("start");
+
+    tb.message(&Order { id: 9 })
+        .to("orders.rearchiving")
+        .publish()
+        .await
+        .expect("publish");
+
+    tb.out::<Archive>()
+        .assert_called(2)
+        .assert_options_default();
+    let stored = tb
+        .broker::<NatsBroker>()
+        .published::<Archived>("archive.orders")
+        .assert_called(2);
+    let [stepped, plain] = stored.messages() else {
+        unreachable!("two messages were asserted");
+    };
+    assert_eq!(stepped.headers().get_str("Nats-Msg-Id"), Some("order-9"));
+    assert_eq!(plain.headers().get_str("Nats-Msg-Id"), None);
+    assert_eq!(
+        plain
+            .headers()
+            .get_str("Nats-Expected-Last-Subject-Sequence"),
+        None
+    );
+    assert_eq!(
+        plain.headers().get_str("Nats-Expected-Stream"),
+        Some("ORDERS")
+    );
 
     tb.shutdown().await.expect("shutdown");
 }

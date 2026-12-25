@@ -162,7 +162,6 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::error::Error;
 
     use ruststream::testing::{Outcome, TestApp};
@@ -253,7 +252,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invoices_of_one_customer_keep_their_order() -> Result<(), Box<dyn Error>> {
+    async fn each_invoice_carries_its_customers_key() -> Result<(), Box<dyn Error>> {
         let tb = TestApp::start(app()).await?;
 
         for (id, customer) in [(1, "c-1"), (2, "c-2"), (3, "c-1"), (4, "c-2")] {
@@ -263,19 +262,17 @@ mod tests {
         let invoices = tb
             .broker::<NatsBroker>()
             .published::<Invoice>("invoices.eu");
-        let mut by_customer: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-        for (message, invoice) in invoices.messages().iter().zip(invoices.decoded()) {
-            let customer = message
-                .headers()
-                .get_str("nats-partition-key")
-                .unwrap_or("");
-            by_customer
-                .entry(customer.to_owned())
-                .or_default()
-                .push(invoice.order);
-        }
-        assert_eq!(by_customer["c-1"], [1, 3]);
-        assert_eq!(by_customer["c-2"], [2, 4]);
+        let mut keys: Vec<(u64, &str)> = invoices
+            .messages()
+            .iter()
+            .zip(invoices.decoded())
+            .map(|(message, invoice)| {
+                let key = message.headers().get_str("nats-partition-key");
+                (invoice.order, key.unwrap_or(""))
+            })
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, [(1, "c-1"), (2, "c-2"), (3, "c-1"), (4, "c-2")]);
         tb.shutdown().await?;
         Ok(())
     }

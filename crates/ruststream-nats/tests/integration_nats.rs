@@ -26,6 +26,7 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use async_nats::jetstream::stream::Config as StreamConfig;
+use futures::stream::select;
 use futures::{Stream, StreamExt};
 use ruststream::runtime::{PublishExt, RequestError};
 use ruststream::{
@@ -39,6 +40,9 @@ use ruststream_nats::{
     JetStreamSubject, NatsBroker, NatsError, NatsMessage, NatsPublish, NatsRequest,
     PARTITION_KEY_HEADER,
 };
+use tokio::io::copy_bidirectional;
+use tokio::net::{TcpListener, TcpStream as AsyncTcpStream};
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use crate::live;
@@ -89,8 +93,22 @@ where
         .expect("the subscription reported an error")
 }
 
+/// The `count` deliveries the test published, each waited for up to [`WAIT`], then whatever else
+/// arrives before `stream` stays quiet for [`IDLE`], so a delivery too many shows as well.
+async fn arrivals<S>(stream: &mut S, count: usize) -> Vec<Vec<u8>>
+where
+    S: Stream<Item = Result<NatsMessage, NatsError>> + Unpin,
+{
+    let mut seen = Vec::with_capacity(count);
+    for _ in 0..count {
+        seen.push(next_delivery(stream, WAIT).await.payload().to_vec());
+    }
+    seen.extend(drain(stream).await);
+    seen
+}
+
 /// Every delivery already waiting on `stream`, in arrival order, ending when it stays quiet for
-/// [`IDLE`]. Used where the assertion is about what did *not* arrive as much as what did.
+/// [`IDLE`]. Used where the assertion is about what did *not* arrive.
 async fn drain<S>(stream: &mut S) -> Vec<Vec<u8>>
 where
     S: Stream<Item = Result<NatsMessage, NatsError>> + Unpin,
@@ -171,10 +189,10 @@ impl JetStreamFixture {
     }
 }
 
-// The half of `JetStreamPublish` that only a stream can answer for: the acknowledgement, and the
-// expectations the policy declares. Both are checked server-side against stream state, so the
-// in-process transport can neither produce the one nor refuse on the other - it routes and says
-// so. This is where a violated expectation is proved to be refused rather than written.
+// The server-side half of the expectations the in-process transport reproduces: the stream's
+// acknowledgement, and a violated expectation refused rather than written.
+// `the_stream_checks_the_expectations_a_publish_states` in `in_process_nats.rs` asserts the same in
+// process; this is what keeps that one honest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_stream_checks_the_expectations_a_publish_states() {
     let Some(fx) = JetStreamFixture::open("expect").await else {
@@ -587,14 +605,13 @@ async fn a_queue_group_splits_the_work_across_its_members() {
     }
 
     {
-        // Which member the server picks is the server's business, so both are drained to
-        // exhaustion and the assertion is on the property a service depends on: each job reached
-        // the group exactly once. Draining rather than taking two is what makes a fan-out fail
-        // here instead of passing whenever the two arrive one apiece by luck.
+        // Which member the server picks is the server's business, so both are read at once and the
+        // assertion is on the property a service depends on: each job reached the group exactly
+        // once. Draining past the two is what makes a fan-out fail here instead of passing
+        // whenever the two arrive one apiece by luck.
         let mut stream_a = std::pin::pin!(worker_a.stream());
         let mut stream_b = std::pin::pin!(worker_b.stream());
-        let mut taken = drain(&mut stream_a).await;
-        taken.extend(drain(&mut stream_b).await);
+        let mut taken = arrivals(&mut select(&mut stream_a, &mut stream_b), 2).await;
         taken.sort();
         assert_eq!(
             taken,
@@ -604,7 +621,7 @@ async fn a_queue_group_splits_the_work_across_its_members() {
 
         let mut every_message = std::pin::pin!(observer.stream());
         assert_eq!(
-            drain(&mut every_message).await,
+            arrivals(&mut every_message, 2).await,
             vec![b"1".to_vec(), b"2".to_vec()],
             "a subscription outside the group still receives every message",
         );
@@ -648,8 +665,7 @@ async fn one_queue_group_name_is_one_group_across_subjects() {
     {
         let mut narrow_stream = std::pin::pin!(narrow.stream());
         let mut wide_stream = std::pin::pin!(wide.stream());
-        let mut taken = drain(&mut narrow_stream).await;
-        taken.extend(drain(&mut wide_stream).await);
+        let mut taken = arrivals(&mut select(&mut narrow_stream, &mut wide_stream), 4).await;
         taken.sort();
         assert_eq!(
             taken,
@@ -1015,7 +1031,7 @@ async fn a_pattern_reads_every_subject_it_matches_and_no_other() {
 
     {
         let mut stream = std::pin::pin!(matched.stream());
-        let mut seen = drain(&mut stream).await;
+        let mut seen = arrivals(&mut stream, 2).await;
         seen.sort();
         assert_eq!(
             seen,
@@ -1563,4 +1579,105 @@ async fn a_refused_request_keeps_its_error() {
         matches!(refusal(&err), NatsError::Closed { .. }),
         "got {err}"
     );
+}
+
+/// Relays the next connection the client opens to the server. Aborting the handle cuts it.
+fn relay(mut client: AsyncTcpStream, server: String) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut server = AsyncTcpStream::connect(server).await.expect("the server");
+        // It ends when either side closes, or when the test cuts it.
+        let _ = copy_bidirectional(&mut client, &mut server).await;
+    })
+}
+
+/// Accepts the client's next connection and relays it at once.
+async fn relay_next(listener: &TcpListener, server: String) -> JoinHandle<()> {
+    relay(next_client(listener).await, server)
+}
+
+async fn next_client(listener: &TcpListener) -> AsyncTcpStream {
+    timeout(WAIT, listener.accept())
+        .await
+        .expect("the client connects")
+        .expect("accept")
+        .0
+}
+
+/// The next message a subscription of the raw client hears.
+async fn heard(subscription: &mut async_nats::Subscriber) -> async_nats::Message {
+    timeout(WAIT, subscription.next())
+        .await
+        .expect("timed out waiting for a message")
+        .expect("the subscription ended")
+}
+
+// The client subscribes to the request's inbox again after a reconnect, so a request that waited
+// through a disconnect still gets the response sent afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_keeps_waiting_through_a_reconnect() {
+    let Some(direct) = connected_or_skip().await else {
+        return;
+    };
+    let url = nats_url().expect("connected above");
+    let server = url.trim_start_matches("nats://").to_owned();
+    let responder = direct.client();
+    let subject = unique_subject("reconnect");
+    let mut requests = responder
+        .subscribe(subject.clone())
+        .await
+        .expect("subscribe");
+    // The server has the subscription once a message published after it comes back.
+    responder
+        .publish(subject.clone(), "ready".into())
+        .await
+        .expect("publish");
+    heard(&mut requests).await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = format!("nats://{}", listener.local_addr().expect("an address"));
+    let (connected, link) = tokio::join!(
+        NatsBroker::new(address).connect(),
+        relay_next(&listener, server.clone())
+    );
+    let connected = connected.expect("connect through the relay");
+    let pending = connected
+        .publisher(NatsRequest)
+        .message(&request(b"ping"))
+        .to(&subject)
+        .timeout(WAIT * 5)
+        .request()
+        .await
+        .expect("sent");
+    let asked = heard(&mut requests).await;
+    let inbox = asked.reply.expect("an inbox");
+
+    // Cut the connection. The client connecting again shows it noticed; the relay holds it
+    // there, so what is published now leaves after the inbox is subscribed again.
+    link.abort();
+    let again = next_client(&listener).await;
+    let back = unique_subject("reconnected");
+    let mut marker = responder.subscribe(back.clone()).await.expect("subscribe");
+    responder
+        .publish(back.clone(), "ready".into())
+        .await
+        .expect("publish");
+    heard(&mut marker).await;
+    connected
+        .client()
+        .publish(back, "back".into())
+        .await
+        .expect("publish");
+    let link = relay(again, server);
+    heard(&mut marker).await;
+
+    responder
+        .publish(inbox, "pong".into())
+        .await
+        .expect("respond");
+    let response = pending.response().await.expect("the response arrives");
+    assert_eq!(response.bytes(), b"pong");
+
+    connected.shutdown().await.expect("shutdown");
+    link.abort();
+    direct.shutdown().await.expect("shutdown");
 }

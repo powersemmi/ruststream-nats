@@ -798,7 +798,9 @@ mod tests {
             // A bare address, which the client also takes.
             ("nats.example.com:4222", "nats.example.com:4222"),
             ("nats://nats.example.com", "nats.example.com"),
-            // User and password.
+            // The document a service generates is meant to be published, so an address that
+            // authenticates the connection must not describe the server it reaches. User and
+            // password.
             (
                 "nats://alice:s3cret@nats.example.com:4222",
                 "nats.example.com:4222",
@@ -840,25 +842,5 @@ mod tests {
             !host.contains('@'),
             "the userinfo separator is gone: {host}"
         );
-    }
-
-    /// The document a service generates is meant to be published, so an address that
-    /// authenticates the connection must not describe the server it reaches.
-    #[test]
-    fn an_address_carrying_credentials_describes_a_server_without_them() {
-        for addr in [
-            "nats://alice:s3cret@nats.example.com:4222",
-            "nats://s3cret@nats.example.com:4222",
-        ] {
-            let host = NatsBroker::new(addr)
-                .describe_server()
-                .host
-                .expect("a networked broker states its host");
-
-            assert_eq!(host, "nats.example.com:4222");
-            assert!(!host.contains("s3cret"), "{addr} leaked {host:?}");
-            assert!(!host.contains("alice"), "{addr} leaked {host:?}");
-            assert!(!host.contains('@'), "{addr} leaked {host:?}");
-        }
     }
 }

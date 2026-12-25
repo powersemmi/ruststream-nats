@@ -14,150 +14,24 @@ use std::pin::pin;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use async_nats::jetstream::consumer::Info as ConsumerInfo;
-use async_nats::jetstream::stream::Config as StreamConfig;
 use futures::{Stream, StreamExt};
-use ruststream::runtime::PublishExt;
-use ruststream::{Broker, ConnectedBroker, IncomingMessage, Settle, Subscriber, nonzero};
-use ruststream_nats::{
-    ConnectedNatsBroker, DeliverPolicy, JetStreamSubject, NatsBroker, NatsError, NatsMessage,
-    NatsPublish, NonZeroDuration,
-};
+use ruststream::{IncomingMessage, Settle, Subscriber, nonzero};
+use ruststream_nats::{DeliverPolicy, JetStreamSubject, NatsError, NatsMessage, NonZeroDuration};
 use tokio::runtime::Builder;
 use tokio::task::block_in_place;
 use tokio::time::timeout;
 
-use crate::live;
-use crate::raw::raw;
+use crate::fixtures::{JetStreamFixture, consumer_info, next_delivery, until_consumer};
 
 /// How long a delivery that is expected may take to arrive.
 const WAIT: Duration = Duration::from_secs(5);
 /// How long a delivery that must not arrive is waited for before the subject is called quiet.
 const IDLE: Duration = Duration::from_millis(400);
-/// The pause between two reads of the server's own state while waiting for it to settle.
-const POLL: Duration = Duration::from_millis(20);
-
 /// The defaults this crate documents for a descriptor that names no window and no cap. The cap
 /// differs from the server's own default of 1000, which is what makes it visible in the consumer
 /// the server created.
 const DEFAULT_ACK_WAIT: Duration = Duration::from_secs(30);
 const DEFAULT_MAX_ACK_PENDING: i64 = 1024;
-
-fn unique_suffix() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default()
-}
-
-/// A live connection plus a stream of its own over `ruststream.consumer.<prefix>.<unique>.>`,
-/// created here and deleted on teardown.
-struct JetStreamFixture {
-    connected: ConnectedNatsBroker,
-    base: String,
-    stream: String,
-}
-
-impl JetStreamFixture {
-    /// `None` skips the test when there is no reachable server.
-    async fn open(prefix: &str) -> Option<Self> {
-        let url = live::url("NATS_TEST_URL")?;
-        let connected = match NatsBroker::new(url.as_str()).connect().await {
-            Ok(connected) => connected,
-            Err(err) => {
-                live::unreachable(&url, &err);
-                return None;
-            }
-        };
-        let suffix = unique_suffix();
-        let base = format!("ruststream.consumer.{prefix}.{suffix}");
-        let stream = format!("RS_IT_CONSUMER_{}_{suffix}", prefix.to_uppercase());
-        connected
-            .jetstream()
-            .create_stream(StreamConfig {
-                name: stream.clone(),
-                subjects: vec![format!("{base}.>")],
-                ..Default::default()
-            })
-            .await
-            .expect("create_stream failed");
-        Some(Self {
-            connected,
-            base,
-            stream,
-        })
-    }
-
-    fn subject(&self, leaf: &str) -> String {
-        format!("{}.{leaf}", self.base)
-    }
-
-    /// A descriptor reading `<base>.<leaf>` from this fixture's stream.
-    fn consumer(&self, leaf: &str) -> JetStreamSubject {
-        JetStreamSubject::new(self.subject(leaf), self.stream.clone())
-    }
-
-    async fn publish(&self, leaf: &str, payload: &[u8]) {
-        self.connected
-            .publisher(NatsPublish)
-            .message(&raw(payload))
-            .to(self.subject(leaf))
-            .publish()
-            .await
-            .expect("publish failed");
-    }
-
-    /// What the server says about the consumer named `durable`.
-    async fn consumer_info(&self, durable: &str) -> ConsumerInfo {
-        self.connected
-            .jetstream()
-            .get_stream(&self.stream)
-            .await
-            .expect("get_stream failed")
-            .consumer_info(durable)
-            .await
-            .expect("consumer_info failed")
-    }
-
-    /// The server's view of the consumer once `ready` holds, or a failure naming what was
-    /// waited for. The consumer's counters move when the server acts, so they are polled rather
-    /// than slept on.
-    async fn until_consumer(
-        &self,
-        durable: &str,
-        what: &str,
-        ready: impl Fn(&ConsumerInfo) -> bool + Send + Sync,
-    ) -> ConsumerInfo {
-        timeout(WAIT, async {
-            loop {
-                let info = self.consumer_info(durable).await;
-                if ready(&info) {
-                    return info;
-                }
-                tokio::time::sleep(POLL).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("the consumer never reported {what}"))
-    }
-
-    async fn teardown(self) {
-        let _ = self.connected.jetstream().delete_stream(&self.stream).await;
-        self.connected.shutdown().await.expect("shutdown failed");
-    }
-}
-
-/// The next delivery on `stream`, or a failure naming what was waited for.
-async fn next_delivery<S>(stream: &mut S, within: Duration) -> NatsMessage
-where
-    S: Stream<Item = Result<NatsMessage, NatsError>> + Unpin,
-{
-    timeout(within, stream.next())
-        .await
-        .expect("timed out waiting for a delivery")
-        .expect("the subscription stream ended")
-        .expect("the subscription reported an error")
-}
 
 /// Asserts that nothing arrives on `stream` within [`IDLE`].
 async fn stays_quiet<S>(stream: &mut S, why: &str)
@@ -178,7 +52,7 @@ where
 // itself writes 1000.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_settings_a_descriptor_names_reach_the_consumer_the_server_created() {
-    let Some(fx) = JetStreamFixture::open("config").await else {
+    let Some(fx) = JetStreamFixture::open("consumer", "config").await else {
         return;
     };
 
@@ -195,7 +69,9 @@ async fn the_settings_a_descriptor_names_reach_the_consumer_the_server_created()
         .await
         .expect("consumer create failed");
 
-    let config = fx.consumer_info("it-configured").await.config;
+    let config = consumer_info(&fx.connected, &fx.stream, "it-configured")
+        .await
+        .config;
     assert_eq!(config.durable_name.as_deref(), Some("it-configured"));
     assert_eq!(config.filter_subject, fx.subject("named"));
     assert_eq!(config.ack_wait, Duration::from_secs(2));
@@ -210,7 +86,9 @@ async fn the_settings_a_descriptor_names_reach_the_consumer_the_server_created()
         .await
         .expect("consumer create failed");
 
-    let config = fx.consumer_info("it-default").await.config;
+    let config = consumer_info(&fx.connected, &fx.stream, "it-default")
+        .await
+        .config;
     assert_eq!(
         config.ack_wait, DEFAULT_ACK_WAIT,
         "a descriptor that names no window gets the documented 30 seconds",
@@ -235,7 +113,7 @@ async fn the_settings_a_descriptor_names_reach_the_consumer_the_server_created()
 // replay it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_consumer_starts_where_the_deliver_policy_says() {
-    let Some(fx) = JetStreamFixture::open("policy").await else {
+    let Some(fx) = JetStreamFixture::open("consumer", "policy").await else {
         return;
     };
     fx.publish("events", b"before").await;
@@ -296,7 +174,7 @@ async fn a_new_consumer_starts_where_the_deliver_policy_says() {
 async fn an_unacknowledged_delivery_comes_back_after_the_ack_wait() {
     const ACK_WAIT: Duration = Duration::from_secs(1);
 
-    let Some(fx) = JetStreamFixture::open("ackwait").await else {
+    let Some(fx) = JetStreamFixture::open("consumer", "ackwait").await else {
         return;
     };
     fx.publish("slow", b"unsettled").await;
@@ -313,15 +191,17 @@ async fn an_unacknowledged_delivery_comes_back_after_the_ack_wait() {
 
     {
         let mut stream = std::pin::pin!(consumer.stream());
+        // Taken before the receipt: the window opens when the server sends the delivery, so an
+        // instant taken after it has arrived measures less than the window.
+        let requested_at = Instant::now();
         let first = next_delivery(&mut stream, WAIT).await;
         assert_eq!(first.redelivery_count(), Some(1));
-        let delivered_at = Instant::now();
         // Dropped without settling: the window is what brings it back, not a negative
         // acknowledgement.
         drop(first);
 
         let again = next_delivery(&mut stream, WAIT).await;
-        let elapsed = delivered_at.elapsed();
+        let elapsed = requested_at.elapsed();
         assert!(
             elapsed >= ACK_WAIT,
             "the redelivery came back after {elapsed:?}, before the {ACK_WAIT:?} window elapsed",
@@ -335,11 +215,15 @@ async fn an_unacknowledged_delivery_comes_back_after_the_ack_wait() {
         again.ack().await.expect("ack failed");
     }
 
-    let info = fx
-        .until_consumer("it-ack-wait", "the redelivery it made", |info| {
-            info.num_redelivered > 0 || info.ack_floor.stream_sequence > 0
-        })
-        .await;
+    let info = until_consumer(
+        &fx.connected,
+        &fx.stream,
+        "it-ack-wait",
+        "the redelivery it made",
+        WAIT,
+        |info| info.num_redelivered > 0 || info.ack_floor.stream_sequence > 0,
+    )
+    .await;
     assert!(
         info.config.ack_wait == ACK_WAIT,
         "the window the descriptor named must be the consumer's own",
@@ -353,7 +237,7 @@ async fn an_unacknowledged_delivery_comes_back_after_the_ack_wait() {
 // outside the filter is proved absent from the subscription rather than absent from the server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_filtered_consumer_reads_only_the_subject_its_filter_names() {
-    let Some(fx) = JetStreamFixture::open("filter").await else {
+    let Some(fx) = JetStreamFixture::open("consumer", "filter").await else {
         return;
     };
 
@@ -382,11 +266,15 @@ async fn a_filtered_consumer_reads_only_the_subject_its_filter_names() {
         .await;
     }
 
-    let info = fx
-        .until_consumer("it-filtered", "the acknowledgement it took", |info| {
-            info.num_ack_pending == 0
-        })
-        .await;
+    let info = until_consumer(
+        &fx.connected,
+        &fx.stream,
+        "it-filtered",
+        "the acknowledgement it took",
+        WAIT,
+        |info| info.num_ack_pending == 0,
+    )
+    .await;
     assert_eq!(
         info.num_pending, 0,
         "the consumer has nothing left to deliver, though the stream still holds both messages",
@@ -416,7 +304,7 @@ async fn a_filtered_consumer_reads_only_the_subject_its_filter_names() {
 // that never reached the server would fail here rather than pass by arriving in order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn max_ack_pending_caps_the_deliveries_in_flight() {
-    let Some(fx) = JetStreamFixture::open("pending").await else {
+    let Some(fx) = JetStreamFixture::open("consumer", "pending").await else {
         return;
     };
     fx.publish("queue", b"first").await;
@@ -442,7 +330,7 @@ async fn max_ack_pending_caps_the_deliveries_in_flight() {
         )
         .await;
 
-        let info = fx.consumer_info("it-one-in-flight").await;
+        let info = consumer_info(&fx.connected, &fx.stream, "it-one-in-flight").await;
         assert_eq!(
             info.num_ack_pending, 1,
             "the server holds one delivery open"
@@ -468,7 +356,7 @@ async fn max_ack_pending_caps_the_deliveries_in_flight() {
 // consumer, and it replays from the start - which is what proves the first one resumed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_durable_consumer_resumes_where_it_left_off() {
-    let Some(fx) = JetStreamFixture::open("durable").await else {
+    let Some(fx) = JetStreamFixture::open("consumer", "durable").await else {
         return;
     };
     fx.publish("log", b"one").await;
@@ -486,11 +374,15 @@ async fn a_durable_consumer_resumes_where_it_left_off() {
     }
     drop(consumer);
 
-    let info = fx
-        .until_consumer("it-durable", "the acknowledgement it took", |info| {
-            info.ack_floor.stream_sequence == 1
-        })
-        .await;
+    let info = until_consumer(
+        &fx.connected,
+        &fx.stream,
+        "it-durable",
+        "the acknowledgement it took",
+        WAIT,
+        |info| info.ack_floor.stream_sequence == 1,
+    )
+    .await;
     assert_eq!(
         info.config.durable_name.as_deref(),
         Some("it-durable"),
@@ -540,7 +432,7 @@ async fn a_durable_consumer_resumes_where_it_left_off() {
 // the runtime it was opened from has stopped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_consumer_opened_from_a_runtime_that_stopped_keeps_delivering() {
-    let Some(fx) = JetStreamFixture::open("foreign").await else {
+    let Some(fx) = JetStreamFixture::open("consumer", "foreign").await else {
         return;
     };
     let source = fx.consumer("opened");

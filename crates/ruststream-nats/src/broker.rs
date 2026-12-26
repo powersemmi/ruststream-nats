@@ -680,6 +680,15 @@ impl ConnectedBroker for ConnectedNatsBroker {
         // The client's own patience with a server that does not answer.
         let deadline = Instant::now() + client.timeout().unwrap_or(STOP_BOUND);
 
+        // Read before the flush, which outlives a reconnect: what was written to the old connection
+        // may be lost, and the flush still succeeds over the new one. The count is read before the
+        // state, so a reconnect between the two is seen. A stop that begins while the client is
+        // disconnected has nothing to compare with: what is queued by then waits for the next
+        // connection.
+        let stats = client.statistics();
+        let connects_at_stop = stats.connects.load(Ordering::Relaxed);
+        let connected_at_stop = client.connection_state() == State::Connected;
+
         // A publish and an acknowledgement are only queued for the client's connection task, so
         // a process that ends now takes them with it. A flush returns once they are written, and
         // never while the client is disconnected.
@@ -687,7 +696,6 @@ impl ConnectedBroker for ConnectedNatsBroker {
             Ok(flushed) => flushed.map_err(|err| NatsError::Shutdown(Box::new(err))),
             Err(elapsed) => Err(NatsError::Shutdown(Box::new(elapsed))),
         };
-        let stats = client.statistics();
         let messages_sent = stats
             .out_messages
             .load(Ordering::Relaxed)
@@ -697,11 +705,13 @@ impl ConnectedBroker for ConnectedNatsBroker {
             .load(Ordering::Relaxed)
             .saturating_sub(connection.confirmations_answered.load(Ordering::Relaxed));
         let connects = stats.connects.load(Ordering::Relaxed);
+        let reconnected = connected_at_stop && connects != connects_at_stop;
         // Not an error when unanswered on a connection that holds: the messages are written, and
         // an account that may not publish the subject gets no answer from a healthy server either.
         // A connection lost meanwhile may have taken them with it: a write to a server that has
         // just gone succeeds, and an answer over a new connection says nothing about the old one.
         let written = match written {
+            Ok(()) if reconnected => Err(connection_lost()),
             Ok(()) => {
                 confirm_received(
                     client,
@@ -714,10 +724,7 @@ impl ConnectedBroker for ConnectedNatsBroker {
                 {
                     Ok(())
                 } else {
-                    Err(NatsError::Shutdown(
-                        "the connection was lost before the server confirmed the last messages"
-                            .into(),
-                    ))
+                    Err(connection_lost())
                 }
             }
             Err(err) => Err(err),
@@ -735,6 +742,12 @@ impl ConnectedBroker for ConnectedNatsBroker {
             connects,
         })
     }
+}
+
+fn connection_lost() -> NatsError {
+    NatsError::Shutdown(
+        "the connection was lost before the server confirmed the last messages".into(),
+    )
 }
 
 /// How long a stop waits for a client that was given no request timeout.

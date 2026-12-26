@@ -4,9 +4,11 @@
 //! the server can say that a stopping service's last messages arrived. Skipped unless
 //! `NATS_TEST_URL` is set.
 
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use async_nats::ConnectOptions;
+use async_nats::connection::State;
 use futures::{FutureExt, StreamExt};
 use ruststream::runtime::PublishExt;
 use ruststream::{Broker, ConnectedBroker, IncomingMessage, Subscribe, Subscriber};
@@ -28,6 +30,8 @@ const PROMPT: Duration = Duration::from_secs(5);
 
 /// A relay to the server that can hold back what the client writes.
 struct Tap {
+    address: String,
+    server: String,
     held: watch::Sender<bool>,
     relay: JoinHandle<()>,
 }
@@ -37,13 +41,26 @@ impl Tap {
     async fn connect(url: &str, options: ConnectOptions) -> (ConnectedNatsBroker, Self) {
         let server = url.trim_start_matches("nats://").to_owned();
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let address = format!("nats://{}", listener.local_addr().expect("an address"));
+        let address = listener.local_addr().expect("an address").to_string();
+        let tap = Self::relay(listener, address, server);
+        let connected = NatsBroker::new(format!("nats://{}", tap.address))
+            .with_options(options)
+            .connect()
+            .await
+            .expect("connect through the tap");
+        (connected, tap)
+    }
+
+    /// Relays one connection: a client that comes back after the tap is cut finds nobody.
+    fn relay(listener: TcpListener, address: String, server: String) -> Self {
         let (held, mut holding) = watch::channel(false);
-        // One connection: a client that comes back after the tap is cut finds nobody.
+        let upstream_address = server.clone();
         let relay = tokio::spawn(async move {
             let (client, _) = listener.accept().await.expect("accept");
             drop(listener);
-            let server = TcpStream::connect(server).await.expect("reach the server");
+            let server = TcpStream::connect(upstream_address)
+                .await
+                .expect("reach the server");
             let (mut from_client, mut to_client) = client.into_split();
             let (mut from_server, mut to_server) = server.into_split();
             let upstream = async move {
@@ -63,12 +80,12 @@ impl Tap {
                 _ = tokio::io::copy(&mut from_server, &mut to_client) => {}
             }
         });
-        let connected = NatsBroker::new(address)
-            .with_options(options)
-            .connect()
-            .await
-            .expect("connect through the tap");
-        (connected, Self { held, relay })
+        Self {
+            address,
+            server,
+            held,
+            relay,
+        }
     }
 
     fn hold(&self) {
@@ -83,6 +100,14 @@ impl Tap {
     async fn cut(self) {
         self.relay.abort();
         let _ = self.relay.await;
+    }
+
+    /// Closes the connection and takes the next one, as a server that restarts does.
+    async fn restart(self) -> Self {
+        let (address, server) = (self.address.clone(), self.server.clone());
+        self.cut().await;
+        let listener = TcpListener::bind(&address).await.expect("bind again");
+        Self::relay(listener, address, server)
     }
 }
 
@@ -171,6 +196,74 @@ async fn a_stop_that_loses_the_connection_before_the_answer_ends_with_an_error()
         matches!(outcome, Err(NatsError::Shutdown(_))),
         "the last message never reached the server: {outcome:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_that_reconnects_while_it_writes_ends_with_an_error() {
+    let Some(url) = live::url("NATS_TEST_URL") else {
+        return;
+    };
+    let (connected, tap) = Tap::connect(&url, ConnectOptions::new()).await;
+    let client = connected.client();
+
+    // The message goes down with the first connection, and everything the stop asks is answered
+    // over the second.
+    tap.hold();
+    publish_last(&connected, "shutdown.restarted").await;
+    let mut stop = std::pin::pin!(connected.shutdown());
+    assert!(stop.as_mut().now_or_never().is_none(), "the stop waits");
+    let _tap = tap.restart().await;
+    timeout(WAIT, async {
+        while client.statistics().connects.load(Ordering::Relaxed) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the client comes back");
+
+    let outcome = timeout(WAIT, stop).await.expect("the stop ends");
+    assert!(
+        matches!(outcome, Err(NatsError::Shutdown(_))),
+        "the last message never reached the server: {outcome:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_during_a_disconnect_delivers_what_waited_for_the_server() {
+    let Some(url) = live::url("NATS_TEST_URL") else {
+        return;
+    };
+    let observer = async_nats::connect(url.as_str()).await.expect("connect");
+    let subject = observer.new_inbox();
+    let mut heard = observer
+        .subscribe(subject.clone())
+        .await
+        .expect("subscribe");
+    observer.flush().await.expect("flush");
+    let (connected, tap) = Tap::connect(&url, ConnectOptions::new()).await;
+    let client = connected.client();
+
+    let (address, server) = (tap.address.clone(), tap.server.clone());
+    tap.cut().await;
+    timeout(WAIT, async {
+        while client.connection_state() == State::Connected {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the client notices");
+    publish_last(&connected, &subject).await;
+    let mut stop = std::pin::pin!(connected.shutdown());
+    assert!(stop.as_mut().now_or_never().is_none(), "the stop waits");
+    let listener = TcpListener::bind(&address).await.expect("bind again");
+    let _tap = Tap::relay(listener, address, server);
+
+    timeout(WAIT, stop)
+        .await
+        .expect("the stop ends")
+        .expect("nothing was lost");
+    let message = timeout(WAIT, heard.next()).await.expect("delivered");
+    assert_eq!(message.expect("open").payload, "last");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

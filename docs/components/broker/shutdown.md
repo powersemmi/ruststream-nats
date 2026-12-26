@@ -21,7 +21,7 @@ The client's `request_timeout` bounds the write, ten seconds by default.
 When the messages cannot be written in that time, as with a server that is gone, the shutdown ends with [`NatsError::Shutdown`](api:ruststream_nats::NatsError::Shutdown).
 The server then has one second to answer, within the same bound.
 When it does not, the shutdown logs a warning and succeeds.
-When the connection is lost during that wait, the last messages may be lost with it, and the shutdown ends with `NatsError::Shutdown`.
+When the connection is lost before the answer, even if the client reconnects, the last messages may be lost with it, and the shutdown ends with `NatsError::Shutdown`.
 
 The request goes to `$JS.API.INFO`, which a server answers with or without JetStream.
 An account with a publish allow list includes this subject, and its subscribe list includes the client's inbox.

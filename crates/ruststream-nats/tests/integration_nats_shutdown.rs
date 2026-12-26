@@ -148,6 +148,32 @@ async fn a_stop_after_the_server_is_gone_ends_with_an_error() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_that_loses_the_connection_before_the_answer_ends_with_an_error() {
+    let Some(url) = live::url("NATS_TEST_URL") else {
+        return;
+    };
+    let (connected, tap) = Tap::connect(&url, ConnectOptions::new()).await;
+
+    // Written to the socket, and lost with the connection before the server reads it.
+    tap.hold();
+    publish_last(&connected, "shutdown.lost").await;
+    let mut stop = std::pin::pin!(connected.shutdown());
+    assert!(
+        timeout(Duration::from_millis(200), &mut stop)
+            .await
+            .is_err(),
+        "the stop waits for the answer"
+    );
+    tap.cut().await;
+
+    let outcome = timeout(WAIT, stop).await.expect("the stop ends");
+    assert!(
+        matches!(outcome, Err(NatsError::Shutdown(_))),
+        "the last message never reached the server: {outcome:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_over_a_silent_link_ends_within_its_bound() {
     let Some(url) = live::url("NATS_TEST_URL") else {
         return;
@@ -266,4 +292,26 @@ async fn subscriptions_under_a_publish_allow_list_wait_for_one_confirmation_betw
         took < Duration::from_secs(3),
         "every subscription waited for an answer of its own: {took:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_counters_leave_the_confirmations_out() {
+    let Some(url) = live::url("NATS_TEST_URL") else {
+        return;
+    };
+    let connected = NatsBroker::new(url).connect().await.expect("connect");
+    let subject = connected.client().new_inbox();
+    let mut subscriber = connected.subscribe(&subject).await.expect("subscribe");
+    publish_last(&connected, &subject).await;
+    {
+        let mut stream = std::pin::pin!(subscriber.stream());
+        let message = timeout(WAIT, stream.next()).await.expect("delivered");
+        assert_eq!(
+            message.expect("open").expect("a message").payload(),
+            b"last"
+        );
+    }
+
+    let closed = connected.shutdown().await.expect("a clean stop");
+    assert_eq!((closed.messages_sent(), closed.messages_received()), (1, 1));
 }

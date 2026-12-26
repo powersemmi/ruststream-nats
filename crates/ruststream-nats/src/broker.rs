@@ -17,9 +17,10 @@ use std::future::Future;
 use std::future::ready;
 use std::panic::resume_unwind;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use async_nats::connection::State;
 use async_nats::jetstream;
 use async_nats::jetstream::consumer::{PullConsumer, pull::Config as ConsumerConfig};
 use async_nats::{Client, ConnectOptions, RequestErrorKind};
@@ -50,6 +51,10 @@ pub(crate) struct NatsConnection {
     /// Set once a subscription's confirmation got no answer, so the ones opened after it do not
     /// each wait for a server that will not give one.
     unconfirmed: AtomicBool,
+    /// The confirmations asked and answered at startup, which the client counts with the
+    /// service's own messages and [`ClosedNatsBroker`] leaves out.
+    confirmations_asked: AtomicU64,
+    confirmations_answered: AtomicU64,
     /// The runtime the broker connected on, where the tasks the client starts on the broker's
     /// behalf (a consumer's pull loop, a `JetStream` context's acknowledgement task) run whichever
     /// thread asks for them.
@@ -73,6 +78,8 @@ impl NatsConnection {
             client,
             closed: AtomicBool::new(false),
             unconfirmed: AtomicBool::new(false),
+            confirmations_asked: AtomicU64::new(0),
+            confirmations_answered: AtomicU64::new(0),
             runtime,
         })
     }
@@ -592,15 +599,23 @@ impl ConnectedNatsBroker {
             .flush()
             .await
             .map_err(|err| NatsError::Subscribe(Box::new(err)))?;
-        if !connection.unconfirmed.load(Ordering::Relaxed)
-            && !confirm_received(
+        if !connection.unconfirmed.load(Ordering::Relaxed) {
+            connection
+                .confirmations_asked
+                .fetch_add(1, Ordering::Relaxed);
+            if confirm_received(
                 client,
                 Instant::now() + CONFIRM_BOUND,
                 "the server did not confirm the subscription",
             )
             .await
-        {
-            connection.unconfirmed.store(true, Ordering::Relaxed);
+            {
+                connection
+                    .confirmations_answered
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                connection.unconfirmed.store(true, Ordering::Relaxed);
+            }
         }
         Ok(NatsSubscriber::from_core(subject, inner))
     }
@@ -673,18 +688,40 @@ impl ConnectedBroker for ConnectedNatsBroker {
             Err(elapsed) => Err(NatsError::Shutdown(Box::new(elapsed))),
         };
         let stats = client.statistics();
-        let messages_sent = stats.out_messages.load(Ordering::Relaxed);
-        let messages_received = stats.in_messages.load(Ordering::Relaxed);
-        // Not an error when unanswered: the messages are written, and an account that may not
-        // publish the subject gets no answer from a healthy server either.
-        if written.is_ok() {
-            confirm_received(
-                client,
-                deadline,
-                "the server did not confirm the last messages sent before the stop",
-            )
-            .await;
-        }
+        let messages_sent = stats
+            .out_messages
+            .load(Ordering::Relaxed)
+            .saturating_sub(connection.confirmations_asked.load(Ordering::Relaxed));
+        let messages_received = stats
+            .in_messages
+            .load(Ordering::Relaxed)
+            .saturating_sub(connection.confirmations_answered.load(Ordering::Relaxed));
+        let connects = stats.connects.load(Ordering::Relaxed);
+        // Not an error when unanswered on a connection that holds: the messages are written, and
+        // an account that may not publish the subject gets no answer from a healthy server either.
+        // A connection lost meanwhile may have taken them with it: a write to a server that has
+        // just gone succeeds, and an answer over a new connection says nothing about the old one.
+        let written = match written {
+            Ok(()) => {
+                confirm_received(
+                    client,
+                    deadline,
+                    "the server did not confirm the last messages sent before the stop",
+                )
+                .await;
+                if client.connection_state() == State::Connected
+                    && stats.connects.load(Ordering::Relaxed) == connects
+                {
+                    Ok(())
+                } else {
+                    Err(NatsError::Shutdown(
+                        "the connection was lost before the server confirmed the last messages"
+                            .into(),
+                    ))
+                }
+            }
+            Err(err) => Err(err),
+        };
         // Queued after the round trip, since the drain ends the connection task without waiting
         // for the server.
         let drained = timeout_at(deadline, client.drain()).await;
@@ -695,7 +732,7 @@ impl ConnectedBroker for ConnectedNatsBroker {
         Ok(ClosedNatsBroker {
             messages_sent,
             messages_received,
-            connects: stats.connects.load(Ordering::Relaxed),
+            connects,
         })
     }
 }

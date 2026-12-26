@@ -40,7 +40,7 @@ configs:
           {
             user: limited
             password: limited
-            permissions: { publish: ["shutdown.>"], subscribe: ["_INBOX.>"] }
+            permissions: { publish: ["shutdown.>"], subscribe: ["shutdown.>", "_INBOX.>"] }
           }
         ]
       }

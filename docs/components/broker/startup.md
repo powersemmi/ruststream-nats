@@ -16,7 +16,12 @@ It covers the TCP connection, the TLS handshake and the login, and waits up to t
 A server that refuses the connection or does not answer in time fails startup with [`NatsError::Connect`](api:ruststream_nats::NatsError::Connect), and the service exits before it reads anything.
 
 A Core NATS subscription is open once the server has confirmed it.
-The broker sends the subscription and waits for one round trip to the server, so everything published after startup reaches it.
+The broker sends the subscription, then a request the server answers, so everything published after startup reaches it.
+The server has one second to answer the request, which goes to `$JS.API.INFO` as the one at [shutdown](./shutdown.md) does.
+
+An account that may not publish that subject gets no answer.
+Startup then waits the second once, for all its subscriptions, and logs a warning.
+A message another connection publishes right after startup can miss such a subscription.
 
 A JetStream subscription looks up the stream its [`JetStreamSubject`](../subscriptions/jetstream-subject.md) names and creates its consumer there.
 A durable consumer that already exists takes the descriptor's settings.

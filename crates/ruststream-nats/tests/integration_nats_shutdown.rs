@@ -9,7 +9,7 @@ use std::time::Duration;
 use async_nats::ConnectOptions;
 use futures::{FutureExt, StreamExt};
 use ruststream::runtime::PublishExt;
-use ruststream::{Broker, ConnectedBroker};
+use ruststream::{Broker, ConnectedBroker, IncomingMessage, Subscribe, Subscriber};
 use ruststream_nats::{ConnectedNatsBroker, NatsBroker, NatsError, NatsPublish};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -202,4 +202,68 @@ async fn a_stop_under_a_publish_allow_list_does_not_wait_out_the_request_timeout
 
     let message = timeout(WAIT, heard.next()).await.expect("delivered");
     assert_eq!(message.expect("open").payload, "last");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subscription_is_at_the_server_once_it_is_opened() {
+    let Some(url) = live::url("NATS_TEST_URL") else {
+        return;
+    };
+    let observer = async_nats::connect(url.as_str()).await.expect("connect");
+    let subject = observer.new_inbox();
+    let (connected, tap) = Tap::connect(&url, ConnectOptions::new()).await;
+
+    tap.hold();
+    let mut opening = std::pin::pin!(connected.subscribe(&subject));
+    assert!(
+        timeout(BOUND, &mut opening).await.is_err(),
+        "the subscription was reported open while the server had not heard of it"
+    );
+    tap.release();
+    let mut subscriber = timeout(WAIT, opening)
+        .await
+        .expect("opened once the server answers")
+        .expect("subscribed");
+
+    observer
+        .publish(subject.clone(), "first".into())
+        .await
+        .expect("publish");
+    observer.flush().await.expect("flush");
+    let mut stream = std::pin::pin!(subscriber.stream());
+    let message = timeout(WAIT, stream.next()).await.expect("delivered");
+    assert_eq!(
+        message.expect("open").expect("a message").payload(),
+        b"first"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscriptions_under_a_publish_allow_list_wait_for_one_confirmation_between_them() {
+    let Some(url) = live::url("NATS_TEST_URL") else {
+        return;
+    };
+    let options = ConnectOptions::with_user_and_password("limited".into(), "limited".into());
+    let connected = NatsBroker::new(url)
+        .with_options(options)
+        .connect()
+        .await
+        .expect("connect as the limited user");
+
+    let began = std::time::Instant::now();
+    let mut subscribers = Vec::new();
+    for index in 0..5 {
+        let subject = format!("shutdown.opened.{index}");
+        let opened = timeout(WAIT, connected.subscribe(&subject)).await;
+        subscribers.push(opened.expect("opened in time").expect("subscribed"));
+    }
+    let took = began.elapsed();
+
+    drop(subscribers);
+
+    // Each unanswered confirmation costs a second.
+    assert!(
+        took < Duration::from_secs(3),
+        "every subscription waited for an answer of its own: {took:?}"
+    );
 }

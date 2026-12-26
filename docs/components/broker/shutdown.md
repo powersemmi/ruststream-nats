@@ -25,6 +25,7 @@ When it does not, the shutdown succeeds and logs a warning.
 The request goes to `$JS.API.INFO`, which a server answers with or without JetStream.
 An account with a publish allow list includes this subject, and its subscribe list includes the client's inbox.
 Without them each stop takes that second and logs the warning, and the server logs a permissions violation.
+[Startup](./startup.md) asks the same request.
 
 The broker marks the connection closed before it drains.
 A publisher taken earlier keeps pointing at the connection, and a publish through it returns `NatsError::Closed` with the subject it was asked to reach.

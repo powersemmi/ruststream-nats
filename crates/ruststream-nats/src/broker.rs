@@ -47,6 +47,9 @@ use crate::{
 pub(crate) struct NatsConnection {
     client: Client,
     closed: AtomicBool,
+    /// Set once a subscription's confirmation got no answer, so the ones opened after it do not
+    /// each wait for a server that will not give one.
+    unconfirmed: AtomicBool,
     /// The runtime the broker connected on, where the tasks the client starts on the broker's
     /// behalf (a consumer's pull loop, a `JetStream` context's acknowledgement task) run whichever
     /// thread asks for them.
@@ -69,6 +72,7 @@ impl NatsConnection {
         Arc::new(Self {
             client,
             closed: AtomicBool::new(false),
+            unconfirmed: AtomicBool::new(false),
             runtime,
         })
     }
@@ -567,7 +571,8 @@ impl ConnectedNatsBroker {
         subject: &str,
         queue_group: Option<&str>,
     ) -> Result<NatsSubscriber, NatsError> {
-        let client = self.connection().live_client(subject)?;
+        let connection = self.connection();
+        let client = connection.live_client(subject)?;
         let subject = subject.to_owned();
         let inner = if let Some(queue) = queue_group {
             client
@@ -580,14 +585,23 @@ impl ConnectedNatsBroker {
                 .await
                 .map_err(|err| NatsError::Subscribe(Box::new(err)))?
         };
-        // Core `SUB` is written without waiting for the server, so without this round trip a
-        // producer on another connection can publish into a subscription the server has not
-        // registered yet and the message is simply lost. Startup pays one flush per subscription;
-        // the JetStream path needs none, its consumer creation is already a request/reply.
+        // A Core `SUB` is only queued in the client, and a flush only writes it. Until the server has
+        // it, a publish from another connection is simply lost, so startup waits for an answer. The
+        // JetStream path needs none: its consumer creation is already a request and a reply.
         client
             .flush()
             .await
             .map_err(|err| NatsError::Subscribe(Box::new(err)))?;
+        if !connection.unconfirmed.load(Ordering::Relaxed)
+            && !confirm_received(
+                client,
+                Instant::now() + CONFIRM_BOUND,
+                "the server did not confirm the subscription",
+            )
+            .await
+        {
+            connection.unconfirmed.store(true, Ordering::Relaxed);
+        }
         Ok(NatsSubscriber::from_core(subject, inner))
     }
 
@@ -661,8 +675,15 @@ impl ConnectedBroker for ConnectedNatsBroker {
         let stats = client.statistics();
         let messages_sent = stats.out_messages.load(Ordering::Relaxed);
         let messages_received = stats.in_messages.load(Ordering::Relaxed);
+        // Not an error when unanswered: the messages are written, and an account that may not
+        // publish the subject gets no answer from a healthy server either.
         if written.is_ok() {
-            confirm_received(client, deadline).await;
+            confirm_received(
+                client,
+                deadline,
+                "the server did not confirm the last messages sent before the stop",
+            )
+            .await;
         }
         // Queued after the round trip, since the drain ends the connection task without waiting
         // for the server.
@@ -687,28 +708,23 @@ const CONFIRM_BOUND: Duration = Duration::from_secs(1);
 
 /// The subject a confirmation is asked on. Every server answers it, with the account's `JetStream`
 /// summary or with "no responders" where there is no `JetStream`, and no service is bothered by it.
-/// An account that may not publish it gets no answer: the server logs a permissions violation at
-/// every stop, and the confirmation takes its whole bound.
+/// An account that may not publish it gets no answer: the server logs a permissions violation each
+/// time it is asked (once at startup, and at every stop), and the confirmation takes its whole bound.
 const CONFIRM_SUBJECT: &str = "$JS.API.INFO";
 
-/// Waits for the server to have what was written before this call. A server reads one connection
+/// Waits for the server to have what was queued before this call. A server reads one connection
 /// in order, so an answer to a later request is that proof. Waits at most [`CONFIRM_BOUND`], and
-/// never past `deadline`.
-async fn confirm_received(client: &Client, deadline: Instant) {
+/// never past `deadline`. Without an answer it logs `unanswered` and returns `false`.
+async fn confirm_received(client: &Client, deadline: Instant, unanswered: &'static str) -> bool {
     let deadline = deadline.min(Instant::now() + CONFIRM_BOUND);
     let reason = match timeout_at(deadline, client.request(CONFIRM_SUBJECT, Bytes::new())).await {
-        Ok(Ok(_)) => return,
-        Ok(Err(err)) if err.kind() == RequestErrorKind::NoResponders => return,
+        Ok(Ok(_)) => return true,
+        Ok(Err(err)) if err.kind() == RequestErrorKind::NoResponders => return true,
         Ok(Err(err)) => err.to_string(),
         Err(elapsed) => elapsed.to_string(),
     };
-    // Not an error: the messages are written, and an account that may not publish the subject gets
-    // no answer from a healthy server either.
-    tracing::warn!(
-        subject = CONFIRM_SUBJECT,
-        %reason,
-        "the server did not confirm the last messages sent before the stop"
-    );
+    tracing::warn!(subject = CONFIRM_SUBJECT, %reason, "{unanswered}");
+    false
 }
 
 // By-subject subscription capability: the runtime's default `Name` source resolves through this

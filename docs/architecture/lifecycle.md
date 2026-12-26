@@ -16,7 +16,7 @@ export const words = {
   "closed": ["ClosedNatsBroker", "the drained counters"],
   "config": ["Addresses and", "options, no I/O"],
   "dial": ["Dial with the", "connect options"],
-  "core": ["Each Core subscription:", "SUB, then a flush"],
+  "core": ["Each Core subscription:", "SUB, then an answer"],
   "jetstream": ["Each JetStream one:", "find the stream,", "create the consumer"],
   "drain": ["Mark closed,", "then drain"],
   "afterShutdown": ["A publisher that outlives the connection", "answers NatsError::Closed, never a silent success"],
@@ -37,9 +37,9 @@ comma-separated list, and [`with_options`](../components/broker/connect-options.
 with those options, and a server it cannot reach fails the start with `NatsError::Connect`.
 
 Each subscription's [descriptor](../components/subscriptions/index.md) resolves once, against the
-connected broker. A Core subscription sends `SUB` and then waits for a flush round trip. The server
-has registered the subscription by then, so a producer on another connection cannot publish into a
-gap. A JetStream subscription looks its stream up by name and creates its pull consumer, both
+connected broker. A Core subscription sends `SUB` and then waits for the server to
+[answer a request](../components/broker/startup.md). The server has registered the subscription by
+then, so a producer on another connection cannot publish into a gap. A JetStream subscription looks its stream up by name and creates its pull consumer, both
 requests the server answers. A stream that does not exist fails the start with
 `NatsError::JetStream`.
 

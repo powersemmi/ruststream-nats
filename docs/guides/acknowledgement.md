@@ -60,7 +60,7 @@ Here the bank takes the payment id as an idempotency key and charges a repeated 
 
 ## Slow handlers and `ack_wait`
 
-The server waits [`ack_wait`](../components/settlement/ack-wait.md) for a settlement, 30 seconds unless the descriptor names another.
+The server waits [`ack_wait`](../components/settlement/ack-wait.md) for a settlement, 30 seconds on a consumer the service creates without naming another value.
 After that it delivers the message again, while the first handler may still run.
 `capture` sets 60 seconds, above the longest time the bank takes to answer.
 Set `ack_wait` above the worst time of the handler, and the two deliveries never overlap.

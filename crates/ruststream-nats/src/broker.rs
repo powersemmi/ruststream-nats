@@ -22,7 +22,6 @@ use std::time::Duration;
 
 use async_nats::connection::State;
 use async_nats::jetstream;
-use async_nats::jetstream::consumer::{PullConsumer, pull::Config as ConsumerConfig};
 use async_nats::{Client, ConnectOptions, RequestErrorKind};
 use bytes::Bytes;
 #[cfg(feature = "testing")]
@@ -35,6 +34,7 @@ use ruststream::{OutgoingMessage, RawMessage};
 use tokio::runtime::Handle;
 use tokio::time::{Instant, timeout_at};
 
+use crate::consumer::{self, NamedSettings};
 #[cfg(feature = "testing")]
 use crate::in_process::{self, Bus, Origin, PublishMode, RouteBook};
 use crate::{
@@ -542,22 +542,10 @@ impl ConnectedNatsBroker {
             }
             SubscriptionPlan::JetStream {
                 stream,
-                durable,
-                filter_subject,
-                ack_wait,
-                max_ack_pending,
-                deliver_policy,
+                consumer,
                 pull_expires,
             } => {
-                let consumer_cfg = ConsumerConfig {
-                    durable_name: durable.map(str::to_owned),
-                    filter_subject: filter_subject.to_owned(),
-                    max_ack_pending,
-                    ack_wait,
-                    deliver_policy,
-                    ..Default::default()
-                };
-                self.subscribe_jetstream(subject, stream, consumer_cfg, pull_expires)
+                self.subscribe_jetstream(subject, stream, consumer, pull_expires)
                     .await
             }
         }
@@ -596,7 +584,7 @@ impl ConnectedNatsBroker {
         &self,
         subject: &str,
         stream_name: &str,
-        consumer_cfg: ConsumerConfig,
+        named: NamedSettings<'_>,
         pull_expires: Duration,
     ) -> Result<NatsSubscriber, NatsError> {
         let connection = self.connection();
@@ -607,10 +595,7 @@ impl ConnectedNatsBroker {
             .await
             .map_err(|err| NatsError::JetStream(Box::new(err)))?;
 
-        let consumer: PullConsumer = stream
-            .create_consumer(consumer_cfg)
-            .await
-            .map_err(|err| NatsError::JetStream(Box::new(err)))?;
+        let consumer = consumer::open(&ctx, &stream, stream_name, named).await?;
         // The stream spawns the consumer's pull loop as it opens.
         let pulling = consumer.clone();
         let messages = connection

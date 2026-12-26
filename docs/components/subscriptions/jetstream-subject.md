@@ -17,7 +17,7 @@ At startup the subscription finds the stream and creates its consumer; a stream 
 The crate creates no stream: the service's deployment does, for example with `nats stream add`.
 Without [`durable`](./durable.md) the consumer is ephemeral, and the server discards it once the subscription closes.
 Each delivery [settles on the server](../settlement/index.md): an `ack` acknowledges it, and a retry or a delay is a negative acknowledgement the server acts on.
-The settings and their defaults:
+The settings, and their values on a consumer the service creates; a [durable](./durable.md) consumer that exists keeps what the descriptor leaves unnamed:
 
 | Setting | Default | What it does |
 | --- | --- | --- |

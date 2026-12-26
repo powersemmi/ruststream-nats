@@ -46,9 +46,10 @@ caps how many messages may wait for an answer at once: at the cap the consumer h
 The acknowledgement subject of each delivery carries its metadata: the stream and consumer names,
 the stream and consumer sequences, the `delivered` count and the number of messages still pending.
 
-`ruststream-nats` creates the consumer when the service starts and sends `ack_wait` (30 seconds),
-`max_ack_pending` (1024) and the deliver policy (all messages) explicitly; the rest of the
-configuration keeps the server's defaults.
+`ruststream-nats` creates a missing consumer when the service starts and sends `ack_wait` (30
+seconds), `max_ack_pending` (1024) and the deliver policy (all messages) explicitly; the rest of the
+configuration keeps the server's defaults. On a durable consumer that exists it changes only what the
+descriptor names.
 
 The model is the NATS server's own
 ([consumers](https://docs.nats.io/nats-concepts/jetstream/consumers),

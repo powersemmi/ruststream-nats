@@ -19,7 +19,7 @@ At startup the broker writes each Core NATS subscription to the connection and d
 A message another connection publishes before the server has registered the subscription is not delivered to it.
 
 A JetStream subscription looks up the stream its [`JetStreamSubject`](../subscriptions/jetstream-subject.md) names and creates its consumer there.
-A durable consumer that already exists takes the descriptor's settings.
+A [durable](../subscriptions/durable.md) consumer that already exists keeps its settings: what the service names it sets, and the rest stays as it is on the server.
 The stream itself belongs to the server: it is created before the service starts, with `nats stream add` or through [`jetstream`](api:ruststream_nats::ConnectedNatsBroker::jetstream).
 A stream the server lacks fails startup with [`NatsError::JetStream`](api:ruststream_nats::NatsError::JetStream).
 

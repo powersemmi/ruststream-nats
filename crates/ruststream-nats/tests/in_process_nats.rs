@@ -453,6 +453,47 @@ async fn a_jetstream_delivery_dropped_unsettled_comes_back_after_ack_wait() {
     again.ack().await.expect("ack");
 }
 
+// The consumer keeps what an earlier subscription gave it: one that names nothing changes nothing.
+#[tokio::test(start_paused = true)]
+async fn a_durable_keeps_the_ack_wait_a_later_subscription_does_not_name() {
+    let broker = connected().await;
+    let durable = || JetStreamSubject::new("orders.kept", "ORDERS").durable("kept");
+    let first = broker
+        .subscribe_with(durable().ack_wait(NonZeroDuration::from_secs(nonzero!(10))))
+        .await
+        .expect("subscribe");
+    drop(first);
+    let mut second = broker.subscribe_with(durable()).await.expect("subscribe");
+    broker
+        .publisher(NatsPublish)
+        .message(&raw(b"slow"))
+        .to("orders.kept")
+        .publish()
+        .await
+        .expect("publish");
+
+    let mut stream = Box::pin(second.stream());
+    drop(next_message(&mut stream).await);
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert_eq!(next_message(&mut stream).await.redelivery_count(), Some(2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_durable_refuses_another_deliver_policy() {
+    let broker = connected().await;
+    let durable = || JetStreamSubject::new("orders.from", "ORDERS").durable("from");
+    let _first = broker
+        .subscribe_with(durable().deliver_policy(DeliverPolicy::New))
+        .await
+        .expect("subscribe");
+    let _same = broker.subscribe_with(durable()).await.expect("subscribe");
+    let refused = broker
+        .subscribe_with(durable().deliver_policy(DeliverPolicy::Last))
+        .await
+        .expect_err("a server does not move a consumer's start");
+    assert!(matches!(refused, NatsError::JetStream(_)), "{refused:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settling_after_the_connection_closed_is_refused() {
     let broker = connected().await;

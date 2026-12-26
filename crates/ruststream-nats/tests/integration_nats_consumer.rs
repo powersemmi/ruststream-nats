@@ -10,18 +10,31 @@
 //!
 //! Skipped unless `NATS_TEST_URL` is set (see `integration_nats.rs` for how to run).
 
+use std::collections::HashMap;
+use std::io;
 use std::pin::pin;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use futures::{Stream, StreamExt};
-use ruststream::{IncomingMessage, Settle, Subscriber, nonzero};
-use ruststream_nats::{DeliverPolicy, JetStreamSubject, NatsError, NatsMessage, NonZeroDuration};
+use async_nats::ConnectOptions;
+use async_nats::jetstream::consumer::{AckPolicy, ReplayPolicy, pull, push};
+use async_nats::jetstream::response::Response;
+use async_nats::jetstream::stream::ConsumerLimits;
+use futures::{FutureExt, Stream, StreamExt};
+use ruststream::{Broker, IncomingMessage, Settle, Subscriber, nonzero};
+use ruststream_nats::{
+    ConnectedNatsBroker, CoreWildcard, DeliverPolicy, JetStreamSubject, NatsBroker, NatsError,
+    NatsMessage, NonZeroDuration,
+};
+use serde_json::Value;
 use tokio::runtime::Builder;
 use tokio::task::block_in_place;
 use tokio::time::timeout;
 
-use crate::fixtures::{JetStreamFixture, consumer_info, next_delivery, until_consumer};
+use crate::fixtures::{
+    JetStreamFixture, connect_or_skip, consumer_info, next_delivery, until_consumer,
+};
 
 /// How long a delivery that is expected may take to arrive.
 const WAIT: Duration = Duration::from_secs(5);
@@ -467,5 +480,443 @@ async fn a_consumer_opened_from_a_runtime_that_stopped_keeps_delivering() {
     }
     drop(subscriber);
 
+    fx.teardown().await;
+}
+
+/// The consumer's configuration as the server words it, fields the client has no name for
+/// included.
+async fn server_config(connected: &ConnectedNatsBroker, stream: &str, name: &str) -> Value {
+    let response: Response<Value> = connected
+        .jetstream()
+        .request(
+            format!("CONSUMER.INFO.{stream}.{name}"),
+            &serde_json::json!({}),
+        )
+        .await
+        .expect("CONSUMER.INFO failed");
+    match response {
+        Response::Ok(mut info) => info["config"].take(),
+        Response::Err { error } => panic!("CONSUMER.INFO was refused: {error}"),
+    }
+}
+
+/// Creates the consumer somebody other than the service made.
+async fn operators_consumer<C>(fx: &JetStreamFixture, config: C)
+where
+    C: async_nats::jetstream::consumer::IntoConsumerConfig
+        + async_nats::jetstream::consumer::FromConsumer,
+{
+    fx.connected
+        .jetstream()
+        .get_stream(&fx.stream)
+        .await
+        .expect("get_stream failed")
+        .create_consumer(config)
+        .await
+        .expect("the operator's consumer was refused");
+}
+
+/// A consumer with every setting a pull consumer takes moved off its default.
+fn tuned(fx: &JetStreamFixture, name: &str) -> pull::Config {
+    pull::Config {
+        durable_name: Some(name.to_owned()),
+        description: Some("made by ops".to_owned()),
+        metadata: HashMap::from([("owner".to_owned(), "ops".to_owned())]),
+        filter_subject: fx.subject("tuned"),
+        deliver_policy: DeliverPolicy::New,
+        replay_policy: ReplayPolicy::Original,
+        ack_wait: Duration::from_secs(7),
+        max_deliver: 5,
+        backoff: vec![Duration::from_secs(7), Duration::from_secs(9)],
+        max_ack_pending: 17,
+        max_waiting: 9,
+        sample_frequency: 50,
+        headers_only: true,
+        max_batch: 10,
+        max_bytes: 1 << 20,
+        max_expires: Duration::from_secs(60),
+        inactive_threshold: Duration::from_secs(3600),
+        memory_storage: true,
+        ..Default::default()
+    }
+}
+
+/// The requests that create or change a consumer of the fixture's stream, as they pass.
+async fn writes_to(fx: &JetStreamFixture) -> ruststream_nats::NatsSubscriber {
+    fx.connected
+        .subscribe_with(CoreWildcard::new(format!(
+            "$JS.API.CONSUMER.CREATE.{}.>",
+            fx.stream
+        )))
+        .await
+        .expect("the watch on the JetStream API was refused")
+}
+
+/// How many of the requests seen so far could change a consumer that exists. A strict create, which
+/// the server refuses when the consumer differs, is not one.
+fn changes_among(writes: &mut ruststream_nats::NatsSubscriber) -> usize {
+    let mut requests = pin!(writes.stream());
+    let mut changes = 0;
+    while let Some(Some(Ok(request))) = requests.next().now_or_never() {
+        let body: Value = serde_json::from_slice(request.payload()).expect("a JSON request");
+        if body["action"] != "create" {
+            changes += 1;
+        }
+    }
+    changes
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_leaves_a_durable_consumer_as_somebody_else_made_it() {
+    let Some(fx) = JetStreamFixture::open("consumer", "kept").await else {
+        return;
+    };
+    operators_consumer(&fx, tuned(&fx, "it-kept")).await;
+    let before = server_config(&fx.connected, &fx.stream, "it-kept").await;
+    let mut writes = writes_to(&fx).await;
+
+    let subscriber = fx
+        .connected
+        .subscribe_with(fx.consumer("tuned").durable("it-kept"))
+        .await
+        .expect("a consumer somebody else tuned stopped the service");
+
+    assert_eq!(
+        server_config(&fx.connected, &fx.stream, "it-kept").await,
+        before
+    );
+    assert_eq!(
+        changes_among(&mut writes),
+        0,
+        "a start with nothing new must write nothing"
+    );
+    drop(subscriber);
+    fx.teardown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_changes_only_what_the_descriptor_names() {
+    let Some(fx) = JetStreamFixture::open("consumer", "named_only").await else {
+        return;
+    };
+    let mut config = tuned(&fx, "it-named-only");
+    // With a backoff the server takes the ack wait from it.
+    config.backoff = Vec::new();
+    operators_consumer(&fx, config).await;
+    let mut expected = server_config(&fx.connected, &fx.stream, "it-named-only").await;
+    expected["ack_wait"] = Value::from(3_000_000_000_u64);
+    expected["max_ack_pending"] = Value::from(5);
+
+    let subscriber = fx
+        .connected
+        .subscribe_with(
+            fx.consumer("tuned")
+                .durable("it-named-only")
+                .ack_wait(NonZeroDuration::from_secs(nonzero!(3)))
+                .max_ack_pending(5),
+        )
+        .await
+        .expect("consumer update failed");
+
+    assert_eq!(
+        server_config(&fx.connected, &fx.stream, "it-named-only").await,
+        expected
+    );
+    drop(subscriber);
+    fx.teardown().await;
+}
+
+/// What the service logged while the guard lives.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().expect("log lock").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_filter_the_service_moves_is_reported_once_with_both_values() {
+    let Some(fx) = JetStreamFixture::open("consumer", "moved").await else {
+        return;
+    };
+    operators_consumer(
+        &fx,
+        pull::Config {
+            durable_name: Some("it-moved".to_owned()),
+            filter_subject: fx.subject("orders.*"),
+            ..Default::default()
+        },
+    )
+    .await;
+    let log = Log::default();
+    let writer = log.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+
+    let subscriber = fx
+        .connected
+        .subscribe_with(fx.consumer("orders.new").durable("it-moved"))
+        .await
+        .expect("consumer update failed");
+
+    let config = consumer_info(&fx.connected, &fx.stream, "it-moved")
+        .await
+        .config;
+    assert_eq!(config.filter_subject, fx.subject("orders.new"));
+    let logged = String::from_utf8(log.0.lock().expect("log lock").clone()).expect("utf-8");
+    let warnings: Vec<&str> = logged
+        .lines()
+        .filter(|line| line.contains("WARN"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{logged}");
+    for part in [
+        "it-moved".to_owned(),
+        fx.subject("orders.*"),
+        fx.subject("orders.new"),
+    ] {
+        assert!(warnings[0].contains(&part), "no {part} in {}", warnings[0]);
+    }
+    drop(subscriber);
+    fx.teardown().await;
+}
+
+// The crate acknowledges every delivery by itself, so a consumer that does not wait for that is
+// one a requeue would silently lose messages on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_consumer_of_another_kind_refuses_the_start() {
+    let Some(fx) = JetStreamFixture::open("consumer", "kind").await else {
+        return;
+    };
+    let mut writes = writes_to(&fx).await;
+    for (name, policy) in [("it-none", AckPolicy::None), ("it-all", AckPolicy::All)] {
+        operators_consumer(
+            &fx,
+            pull::Config {
+                durable_name: Some(name.to_owned()),
+                ack_policy: policy,
+                filter_subject: fx.subject("kind"),
+                ..Default::default()
+            },
+        )
+        .await;
+        let refused = fx
+            .connected
+            .subscribe_with(fx.consumer("kind").durable(name))
+            .await
+            .expect_err("a consumer that does not wait for each ack was accepted");
+        println!("{name}: {refused:?}");
+        let config = consumer_info(&fx.connected, &fx.stream, name).await.config;
+        assert_eq!(config.ack_policy, policy);
+    }
+
+    operators_consumer(
+        &fx,
+        push::Config {
+            durable_name: Some("it-push".to_owned()),
+            deliver_subject: format!("elsewhere.{}", fx.stream),
+            ack_policy: AckPolicy::Explicit,
+            filter_subject: fx.subject("other"),
+            ..Default::default()
+        },
+    )
+    .await;
+    let before = server_config(&fx.connected, &fx.stream, "it-push").await;
+    while pin!(writes.stream()).next().now_or_never().is_some() {}
+    let refused = fx
+        .connected
+        .subscribe_with(fx.consumer("kind").durable("it-push"))
+        .await
+        .expect_err("a push consumer was accepted");
+    println!("it-push: {refused:?}");
+    assert_eq!(
+        server_config(&fx.connected, &fx.stream, "it-push").await,
+        before
+    );
+    fx.teardown().await;
+}
+
+// Two replicas find no consumer at the same moment. One of them creates it, the other puts what it
+// names into that one, so the outcome does not depend on who came first. The two name different
+// settings, which is what a rollout of a new version looks like.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replicas_starting_at_once_end_with_one_consumer_that_has_what_each_names() {
+    let Some(fx) = JetStreamFixture::open("consumer", "replicas").await else {
+        return;
+    };
+    let Some((_, other)) = connect_or_skip().await else {
+        return;
+    };
+    for round in 0..20 {
+        let name = format!("it-replica-{round}");
+        let descriptor = || fx.consumer("replicas").durable(name.clone());
+        let (first, second) = tokio::join!(
+            fx.connected
+                .subscribe_with(descriptor().ack_wait(NonZeroDuration::from_secs(nonzero!(9)))),
+            other.subscribe_with(descriptor().max_ack_pending(5)),
+        );
+        first.expect("the first replica did not start");
+        second.expect("the second replica did not start");
+
+        let config = consumer_info(&fx.connected, &fx.stream, &name).await.config;
+        assert_eq!(config.ack_wait, Duration::from_secs(9), "round {round}");
+        assert_eq!(config.max_ack_pending, 5, "round {round}");
+    }
+    fx.teardown().await;
+}
+
+// A lookup of a name with a dot is a request nothing answers, so such a name has to be refused the
+// way the server refuses it, at once and in its own words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_durable_name_the_server_refuses_is_reported_in_its_words() {
+    let Some(fx) = JetStreamFixture::open("consumer", "name").await else {
+        return;
+    };
+    let refused = fx
+        .connected
+        .subscribe_with(fx.consumer("name").durable("it.dotted"))
+        .await
+        .expect_err("a name with a dot was accepted");
+    assert!(refused.to_string().contains("10017"), "{refused}");
+    fx.teardown().await;
+}
+
+/// The stand's account that may not read a consumer, so a start that asks for one gets no answer.
+async fn without_the_right_to_read(url: &str) -> ConnectedNatsBroker {
+    NatsBroker::new(url)
+        .with_options(ConnectOptions::with_user_and_password(
+            "no-consumer-info".to_owned(),
+            "no-consumer-info".to_owned(),
+        ))
+        .connect()
+        .await
+        .expect("the stand has no such user")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_that_may_not_read_consumers_starts_on_one_it_creates() {
+    let Some(fx) = JetStreamFixture::open("consumer", "norightabsent").await else {
+        return;
+    };
+    let Some((url, _)) = connect_or_skip().await else {
+        return;
+    };
+    let limited = without_the_right_to_read(&url).await;
+    let mut subscriber = limited
+        .subscribe_with(fx.consumer("norightabsent").durable("it-limited"))
+        .await
+        .expect("a consumer that does not exist was not created");
+
+    fx.publish("norightabsent", b"one").await;
+    let mut deliveries = pin!(subscriber.stream());
+    let delivery = next_delivery(&mut deliveries, WAIT).await;
+    assert_eq!(delivery.payload(), b"one");
+    delivery.ack().await.expect("ack failed");
+
+    let config = consumer_info(&fx.connected, &fx.stream, "it-limited")
+        .await
+        .config;
+    assert_eq!(config.ack_wait, DEFAULT_ACK_WAIT);
+    fx.teardown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_that_may_not_read_consumers_starts_on_one_that_matches() {
+    let Some(fx) = JetStreamFixture::open("consumer", "norightsame").await else {
+        return;
+    };
+    let Some((url, _)) = connect_or_skip().await else {
+        return;
+    };
+    let descriptor = || {
+        fx.consumer("norightsame")
+            .durable("it-limited")
+            .max_ack_pending(5)
+    };
+    fx.connected
+        .subscribe_with(descriptor())
+        .await
+        .expect("the first start failed");
+
+    let limited = without_the_right_to_read(&url).await;
+    limited
+        .subscribe_with(descriptor())
+        .await
+        .expect("a consumer that matches was not accepted");
+    fx.teardown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_that_may_not_read_consumers_is_told_which_right_a_different_one_takes() {
+    let Some(fx) = JetStreamFixture::open("consumer", "norightother").await else {
+        return;
+    };
+    let Some((url, _)) = connect_or_skip().await else {
+        return;
+    };
+    operators_consumer(&fx, tuned(&fx, "it-limited")).await;
+    let before = server_config(&fx.connected, &fx.stream, "it-limited").await;
+
+    let limited = without_the_right_to_read(&url).await;
+    let refused = limited
+        .subscribe_with(fx.consumer("tuned").durable("it-limited"))
+        .await
+        .expect_err("a consumer nothing can read was taken over");
+
+    let right = format!("$JS.API.CONSUMER.INFO.{}.it-limited", fx.stream);
+    assert!(refused.to_string().contains(&right), "{refused}");
+    let after = server_config(&fx.connected, &fx.stream, "it-limited").await;
+    assert_eq!(after, before);
+    fx.teardown().await;
+}
+
+// A stream may since have been given a limit the crate's defaults exceed. The server then refuses
+// the create for that limit and not because the consumer exists, which changes nothing for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_consumer_under_a_stream_limit_below_the_default_is_kept() {
+    let Some(fx) = JetStreamFixture::open("consumer", "limited").await else {
+        return;
+    };
+    let jetstream = fx.connected.jetstream();
+    let mut stream = jetstream
+        .get_stream(&fx.stream)
+        .await
+        .expect("get_stream failed");
+    let mut config = stream.info().await.expect("stream info").config.clone();
+    config.consumer_limits = Some(ConsumerLimits {
+        max_ack_pending: 100,
+        ..Default::default()
+    });
+    jetstream
+        .update_stream(config)
+        .await
+        .expect("the stream limit was refused");
+    let ops = pull::Config {
+        durable_name: Some("it-under".to_owned()),
+        filter_subject: fx.subject("limited"),
+        max_ack_pending: 50,
+        ..Default::default()
+    };
+    operators_consumer(&fx, ops).await;
+
+    fx.connected
+        .subscribe_with(fx.consumer("limited").durable("it-under"))
+        .await
+        .expect("an existing consumer was not kept");
+
+    let kept = consumer_info(&fx.connected, &fx.stream, "it-under")
+        .await
+        .config;
+    assert_eq!(kept.max_ack_pending, 50);
     fx.teardown().await;
 }

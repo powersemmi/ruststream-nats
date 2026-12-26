@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod broker;
+mod consumer;
 mod convert;
 mod error;
 #[cfg(feature = "testing")]

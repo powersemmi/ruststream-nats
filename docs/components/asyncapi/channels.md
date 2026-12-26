@@ -23,6 +23,8 @@ A channel read by a [`JetStreamSubject`](../subscriptions/jetstream-subject.md) 
 | `maxAckPending` | how many unacknowledged deliveries the consumer may hold |
 | `deliverPolicy` | where a new consumer starts: `all`, `new`, `last`, `last_per_subject`, `by_start_sequence` or `by_start_time` |
 
+`ackWaitSeconds`, `maxAckPending` and `deliverPolicy` appear when the descriptor names them.
+
 A channel a [`JetStreamPublish`](../publishing/jetstream-publish/index.md) with [`expect_stream`](../publishing/jetstream-publish/expect-stream.md) publishes to reports `expectedStream` and `subject`.
 The subject is the destination the mount site resolved, the one the stream has to store.
 A Core NATS subscription, a JetStream publish that requires no stream and a plain `Publish` add nothing to the channel.

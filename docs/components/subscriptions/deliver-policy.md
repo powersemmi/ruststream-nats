@@ -18,7 +18,7 @@ The type is the one `async-nats` defines, re-exported by the crate.
 `Last` starts with the newest message of the stream, and `LastPerSubject` with the newest message of each subject the filter matches.
 `ByStartSequence` starts at a stream sequence, and `ByStartTime` at the first message stored at or after a time.
 The policy applies once, when the consumer is created.
-A [durable](./durable.md) consumer that already exists resumes from its own position.
+A [durable](./durable.md) consumer that already exists resumes from its own position, and a descriptor that names another policy than the consumer's fails startup.
 An ephemeral consumer is created on every startup, so it starts from its policy each time.
 
 ## Example

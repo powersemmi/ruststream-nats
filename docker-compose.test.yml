@@ -30,7 +30,8 @@ volumes:
   nats-data:
 
 # A client that names no user is `app`, with every permission. `limited` may publish only under
-# `shutdown.`, so the tests have an account the server leaves unanswered on any other subject.
+# `shutdown.`, so the tests have an account the server leaves unanswered on any other subject. The
+# account `no-consumer-info` may do everything but read a consumer, as one with a narrow allow list.
 configs:
   users:
     content: |
@@ -41,6 +42,11 @@ configs:
             user: limited
             password: limited
             permissions: { publish: ["shutdown.>"], subscribe: ["_INBOX.>"] }
+          }
+          {
+            user: no-consumer-info
+            password: no-consumer-info
+            permissions: { publish: { deny: ["$$JS.API.CONSUMER.INFO.>"] } }
           }
         ]
       }

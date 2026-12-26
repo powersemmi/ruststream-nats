@@ -86,6 +86,7 @@ So every replica of the service shows every order event.
 `All`, the default, starts at the first message the stream holds, and `New` at the next message published.
 `Last`, `LastPerSubject`, `ByStartSequence` and `ByStartTime` start at the last message, the last message of each subject, a sequence number or a point in time.
 The policy applies once, when the consumer is created; after that a durable consumer resumes from its own position.
+On a durable consumer that exists, the service sets what it names, and the rest stays as it is on the server.
 
 ## Batches
 

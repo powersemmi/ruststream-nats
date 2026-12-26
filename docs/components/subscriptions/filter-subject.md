@@ -17,6 +17,7 @@ Without `filter_subject` the filter is the subject given to `JetStreamSubject::n
 With it, the descriptor's subject stays the subscription's name, and the filter decides what arrives.
 A filter may be a pattern with `*` and `>`.
 A durable consumer has one filter, the one its last subscription opened with.
+A start that finds another filter on the server replaces it and logs a warning with both values.
 
 ## Example
 

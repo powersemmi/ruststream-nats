@@ -34,6 +34,6 @@ JetStream 拉取消费者按客户端的请求成批交出消息，并等待对�
 
 每次投递的确认 subject 携带它的元数据：流和消费者的名字、流序号和消费者序号、`delivered` 计数，以及仍在等待的消息数。
 
-`ruststream-nats` 在服务启动时创建消费者，并显式发送 `ack_wait`（30 秒）、`max_ack_pending`（1024）和投递策略（全部消息）。其余配置保持服务器的默认值。
+服务启动时，如果消费者不存在，`ruststream-nats` 会创建它，并显式发送 `ack_wait`（30 秒）、`max_ack_pending`（1024）和投递策略（全部消息）。其余配置取服务器的默认值。对于已经存在的持久化消费者，它只修改描述符指定的设置。
 
 这一模型就是 NATS 服务器自己的模型（[消费者](https://docs.nats.io/nats-concepts/jetstream/consumers)和[确认模型](https://docs.nats.io/using-nats/developer/develop_jetstream/consumers#acknowledgement-models)）。

@@ -15,6 +15,8 @@ A handler over `&[T]` is a batch handler, and [`batch(n)`](api:ruststream::runti
 On a [`JetStreamSubject`](./jetstream-subject.md) one batch is one pull request: the consumer asks the server for up to `n` messages.
 The fetch ends once it holds `n`, or once [`pull_expires`](api:ruststream_nats::JetStreamSubject::pull_expires) runs out with fewer, 5 seconds by default.
 `pull_expires` takes a [`NonZeroDuration`](api:ruststream_nats::NonZeroDuration), because a fetch that expires at once would spin.
+A consumer's `max_batch` below `n` makes one batch out of several pulls, and its `max_expires` shortens the default wait.
+A `pull_expires` named above `max_expires` fails the first batch read and ends the subscription.
 Core NATS has no batch on the wire, so the client collects up to `n` deliveries and closes a short batch 10 ms after its first one.
 One outcome settles every message of the batch.
 A `Vec<HandlerOutcome>` settles message `i` with outcome `i`.

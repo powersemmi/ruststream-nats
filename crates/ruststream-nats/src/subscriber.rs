@@ -17,13 +17,14 @@ use tracing::warn;
 
 #[cfg(feature = "testing")]
 use self::fills::InProcessPulls;
-use self::fills::{Pulls, Sides};
+use self::fills::{Pulls, Refused, Sides};
 
 mod fills;
 
 #[cfg(feature = "testing")]
 use crate::in_process::{Consumer, Feed};
 use crate::{
+    consumer,
     error::NatsError,
     message::{CoreMessage, JetStreamMessage, NatsMessage},
 };
@@ -52,7 +53,8 @@ struct JetStreamKind {
     inner: Pin<Box<PullStream>>,
     consumer: PullConsumer,
     stream_name: String,
-    pull_expires: Duration,
+    /// As the descriptor named it; a batch stream measures it against the consumer's limit.
+    pull_expires: Option<Duration>,
 }
 
 /// The plain Core NATS subscription: one delivery per stream item, which is what
@@ -108,6 +110,7 @@ impl Subscriber for CoreSubscriber {
 ///
 /// A handler over `&[T]` takes its deliveries in batches, and the mount site sets the largest
 /// batch with `batch(n)`. On `JetStream` one batch is one pull request for at most `n` messages,
+/// or several where the consumer's `max_batch` is below `n`,
 /// and [`pull_expires`](crate::JetStreamSubject::pull_expires) closes a short one early. Core NATS
 /// has no batch on the wire, so the client assembles one and closes a partial batch 10 ms after
 /// its first delivery.
@@ -223,7 +226,7 @@ impl NatsSubscriber {
         stream_name: String,
         inner: PullStream,
         consumer: PullConsumer,
-        pull_expires: Duration,
+        pull_expires: Option<Duration>,
     ) -> Self {
         Self {
             subject,
@@ -290,11 +293,17 @@ impl BatchSubscriber for NatsSubscriber {
     /// messages.
     ///
     /// `size` is the registration's batch size, and each transport spends it in its own currency.
-    /// `JetStream` batches on the wire: one batch is one pull `fetch` of up to `size` messages,
+    /// `JetStream` batches on the wire: one batch is one pull `fetch` of up to `size` messages (or
+    /// several, none above the consumer's `max_batch`), each
     /// waiting at most [`pull_expires`](crate::JetStreamSubject::pull_expires) before delivering a
     /// partial batch (an empty fetch is retried, so a fill never hands over an empty batch). Core NATS has no wire-level batching, so its batches are assembled on the client
     /// by the framework's [`BufferedSubscriber`]: a batch closes at `size` deliveries or 10 ms
     /// after its first one, whichever comes first.
+    ///
+    /// # Errors
+    ///
+    /// A fill returns [`NatsError::JetStream`] when a pull fails. A `pull_expires` named above the
+    /// consumer's `max_expires` is returned once, and the stream then ends.
     ///
     /// Drive a subscriber through either [`Subscriber::stream`] or `batches`, not both at once:
     /// on `JetStream` each issues its own pull requests, so deliveries would be split between
@@ -314,18 +323,24 @@ impl BatchSubscriber for NatsSubscriber {
             SubscriberKind::Core(core) => Sides::left(core.batches(size)),
             SubscriberKind::JetStream(js) => {
                 let consumer = &js.consumer;
-                let max = size.get();
-                let expires = js.pull_expires;
-                let pulls = Pulls::new(
-                    move || {
-                        consumer
-                            .fetch()
-                            .max_messages(max)
-                            .expires(expires)
-                            .messages()
-                    },
-                    size,
-                );
+                let limits = &consumer.cached_info().config;
+                let pulls = match consumer::pull_expires(consumer, js.pull_expires) {
+                    Ok(expires) => Sides::left(Pulls::new(
+                        move |max, at_most: Option<Duration>| {
+                            let expires = at_most.map_or(expires, |at_most| at_most.min(expires));
+                            consumer
+                                .fetch()
+                                .max_messages(max)
+                                .expires(expires)
+                                .messages()
+                        },
+                        size,
+                        limits.max_batch,
+                        limits.max_ack_pending,
+                    )),
+                    // Every pull would be refused the same way, so the subscription ends.
+                    Err(err) => Sides::right(Refused::new(err)),
+                };
                 // The in-process arm is a third stream type, so the production one is nested
                 // beside it only when the feature brings it.
                 #[cfg(feature = "testing")]

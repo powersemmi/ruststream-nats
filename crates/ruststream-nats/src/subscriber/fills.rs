@@ -5,6 +5,7 @@ use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use async_nats::jetstream::consumer::pull::{Batch, BatchError};
 use futures::Stream;
@@ -19,6 +20,11 @@ use crate::message::JetStreamMessage;
 use crate::{error::NatsError, message::NatsMessage};
 
 use super::jetstream_message;
+
+/// How long a pull that only tops a batch up waits when nothing is left for it: the server answers
+/// an empty pull when it expires, and the batch already holds messages. It matches the window a
+/// Core NATS batch is closed in.
+const TOP_UP_EXPIRES: Duration = Duration::from_millis(10);
 
 pin_project! {
     /// One of two batch streams, chosen when the subscription opens its batches.
@@ -59,7 +65,8 @@ where
 }
 
 pin_project! {
-    /// `JetStream` batches: one batch is one pull request for at most `size` messages.
+    /// `JetStream` batches: one batch is one pull request for at most `size` messages, or several
+    /// where the consumer's `max_batch` is below `size`.
     ///
     /// The pull request in flight is held in place, and the messages it returns go straight into
     /// the lent slot, so a partial batch survives a dropped poll.
@@ -69,28 +76,48 @@ pin_project! {
         fetching: Option<Fetching>,
         batch: Option<Batch>,
         size: NonZeroUsize,
+        // The most one request may ask for, the most one batch can hold unacknowledged, and what
+        // the request in flight has yet to deliver.
+        max_request: usize,
+        max_held: usize,
+        due: usize,
     }
 }
 
 impl<Fetch, Fetching> Pulls<Fetch, Fetching>
 where
-    Fetch: FnMut() -> Fetching,
+    Fetch: FnMut(usize, Option<Duration>) -> Fetching,
     Fetching: Future<Output = Result<Batch, BatchError>>,
 {
-    /// Batches of at most `size`, each pulled by one call of `fetch`.
-    pub(super) const fn new(fetch: Fetch, size: NonZeroUsize) -> Self {
+    /// Batches of at most `size`, pulled by calls of `fetch` with the messages to ask for and,
+    /// for a pull that tops a batch up, the longest it may wait. `max_batch` is the consumer's
+    /// limit on one request and `max_ack_pending` its limit on unacknowledged messages, where
+    /// zero or less means none.
+    pub(super) fn new(
+        fetch: Fetch,
+        size: NonZeroUsize,
+        max_batch: i64,
+        max_ack_pending: i64,
+    ) -> Self {
+        let within = |limit| match usize::try_from(limit) {
+            Ok(limit) if limit > 0 => limit.min(size.get()),
+            _ => size.get(),
+        };
         Self {
             fetch,
             fetching: None,
             batch: None,
             size,
+            max_request: within(max_batch),
+            max_held: within(max_ack_pending),
+            due: 0,
         }
     }
 }
 
 impl<Fetch, Fetching> BatchStream<Vec<NatsMessage>> for Pulls<Fetch, Fetching>
 where
-    Fetch: FnMut() -> Fetching,
+    Fetch: FnMut(usize, Option<Duration>) -> Fetching,
     Fetching: Future<Output = Result<Batch, BatchError>>,
 {
     type Error = NatsError;
@@ -106,6 +133,7 @@ where
                 match ready!(Pin::new(batch).poll_next(cx)) {
                     Some(Ok(message)) => {
                         slot.push(jetstream_message(message));
+                        *this.due = this.due.saturating_sub(1);
                         if slot.len() < this.size.get() {
                             continue;
                         }
@@ -124,22 +152,58 @@ where
                         *this.batch = None;
                         continue;
                     }
+                    // A request served in full says nothing about what is left.
+                    None if *this.due == 0 && slot.len() < *this.max_held => {
+                        *this.batch = None;
+                        continue;
+                    }
                     None => {}
                 }
                 *this.batch = None;
                 return Poll::Ready(Some(Ok(())));
             }
             let Some(fetching) = this.fetching.as_mut().as_pin_mut() else {
-                this.fetching.set(Some((this.fetch)()));
+                *this.due = (this.size.get() - slot.len()).min(*this.max_request);
+                let at_most = (!slot.is_empty()).then_some(TOP_UP_EXPIRES);
+                this.fetching.set(Some((this.fetch)(*this.due, at_most)));
                 continue;
             };
             let fetched = ready!(fetching.poll(cx));
             this.fetching.set(None);
             match fetched {
                 Ok(batch) => *this.batch = Some(batch),
+                Err(err) if !slot.is_empty() => {
+                    warn!(
+                        target: "ruststream::nats",
+                        error = %err,
+                        "jetstream fetch error mid-batch; delivering the partial batch",
+                    );
+                    return Poll::Ready(Some(Ok(())));
+                }
                 Err(err) => return Poll::Ready(Some(Err(NatsError::JetStream(Box::new(err))))),
             }
         }
+    }
+}
+
+/// Batches no pull may be sent for: the reason comes out of the first fill, and the stream ends.
+pub(super) struct Refused(Option<NatsError>);
+
+impl Refused {
+    pub(super) const fn new(reason: NatsError) -> Self {
+        Self(Some(reason))
+    }
+}
+
+impl BatchStream<Vec<NatsMessage>> for Refused {
+    type Error = NatsError;
+
+    fn poll_fill(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _slot: &mut Vec<NatsMessage>,
+    ) -> Poll<Option<Result<(), NatsError>>> {
+        Poll::Ready(self.get_mut().0.take().map(Err))
     }
 }
 

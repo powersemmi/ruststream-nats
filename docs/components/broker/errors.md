@@ -22,7 +22,7 @@ The `async-nats` error behind it is its `source`, so the client's types stay out
 | `Publish` | a publish was refused: a subject or a header the protocol cannot carry, a message over the server's payload limit, or a request nobody subscribes to |
 | `RequestTimeout` | the time of a request ran out before the client took it, as in a long disconnect, or the deprecated `RequestReply::request` call got no response within its timeout |
 | `Closed` | a publisher was used after the broker shut down; it carries the subject |
-| `Shutdown` | draining the connection at shutdown failed |
+| `Shutdown` | at shutdown, the last messages could not be written, the client reconnected meanwhile, the server did not confirm them and the client is disconnected, or the connection could not be drained |
 | `InvalidOptions` | a descriptor names an empty subject, or a delayed copy is sent to a `CoreSubject` that holds a pattern |
 
 A service meets the error in three places.

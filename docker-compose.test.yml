@@ -6,12 +6,15 @@ services:
   nats:
     image: nats:2-alpine
     container_name: ruststream-nats
-    command: ["-js", "-m", "8222", "--store_dir=/data"]
+    command: ["-c", "/etc/nats/users.conf", "-js", "-m", "8222", "--store_dir=/data"]
     ports:
       - "127.0.0.1:4222:4222"
       - "127.0.0.1:8222:8222"
     volumes:
       - nats-data:/data
+    configs:
+      - source: users
+        target: /etc/nats/users.conf
     healthcheck:
       test:
         [
@@ -25,3 +28,20 @@ services:
 
 volumes:
   nats-data:
+
+# A client that names no user is `app`, with every permission. `limited` may publish only under
+# `shutdown.`, so the tests have an account the server leaves unanswered on any other subject.
+configs:
+  users:
+    content: |
+      authorization {
+        users: [
+          { user: app, password: app }
+          {
+            user: limited
+            password: limited
+            permissions: { publish: ["shutdown.>"], subscribe: ["_INBOX.>"] }
+          }
+        ]
+      }
+      no_auth_user: app

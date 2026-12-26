@@ -15,8 +15,8 @@ The connect is one dial of the `async-nats` client.
 It covers the TCP connection, the TLS handshake and the login, and waits up to the [`connection_timeout`](./connect-options.md) of the options, five seconds by default.
 A server that refuses the connection or does not answer in time fails startup with [`NatsError::Connect`](api:ruststream_nats::NatsError::Connect), and the service exits before it reads anything.
 
-A Core NATS subscription is open once the server has confirmed it.
-The broker sends the subscription and waits for one round trip to the server, so everything published after startup reaches it.
+At startup the broker writes each Core NATS subscription to the connection and does not wait for the server to confirm it.
+A message another connection publishes before the server has registered the subscription is not delivered to it.
 
 A JetStream subscription looks up the stream its [`JetStreamSubject`](../subscriptions/jetstream-subject.md) names and creates its consumer there.
 A durable consumer that already exists takes the descriptor's settings.

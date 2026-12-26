@@ -37,9 +37,9 @@ comma-separated list, and [`with_options`](../components/broker/connect-options.
 with those options, and a server it cannot reach fails the start with `NatsError::Connect`.
 
 Each subscription's [descriptor](../components/subscriptions/index.md) resolves once, against the
-connected broker. A Core subscription sends `SUB` and then waits for a flush round trip. The server
-has registered the subscription by then, so a producer on another connection cannot publish into a
-gap. A JetStream subscription looks its stream up by name and creates its pull consumer, both
+connected broker. A Core subscription sends `SUB` and waits until it is written to the connection,
+not until the server confirms it. A producer on another connection can publish before the server has
+registered the subscription, and that message does not reach it. A JetStream subscription looks its stream up by name and creates its pull consumer, both
 requests the server answers. A stream that does not exist fails the start with
 `NatsError::JetStream`.
 

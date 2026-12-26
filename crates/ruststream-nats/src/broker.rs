@@ -580,10 +580,10 @@ impl ConnectedNatsBroker {
                 .await
                 .map_err(|err| NatsError::Subscribe(Box::new(err)))?
         };
-        // Core `SUB` is written without waiting for the server, so without this round trip a
-        // producer on another connection can publish into a subscription the server has not
-        // registered yet and the message is simply lost. Startup pays one flush per subscription;
-        // the JetStream path needs none, its consumer creation is already a request/reply.
+        // Core `SUB` is only queued for the client's connection task, so a flush writes it before
+        // startup goes on. A flush waits for the write, not for the server: a producer on another
+        // connection can still publish before the server has registered the subscription. The
+        // JetStream path needs none, its consumer creation is already a request/reply.
         client
             .flush()
             .await

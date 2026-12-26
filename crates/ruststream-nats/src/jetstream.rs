@@ -23,8 +23,6 @@ use async_nats::jetstream::context::{
 };
 use async_nats::jetstream::message::PublishMessage;
 use bytes::BytesMut;
-#[cfg(feature = "testing")]
-use ruststream::HeaderMap;
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::{Binding, Bindings};
 use ruststream::runtime::{PublishBuilder, PublishSink};
@@ -51,23 +49,12 @@ use crate::subject::JETSTREAM_EXTENSION;
 /// The acknowledgement a `JetStream` stream returns for an accepted publish.
 pub use async_nats::jetstream::publish::PublishAck;
 
-/// The `JetStream` protocol header names, as `async-nats` writes them on the wire.
-#[cfg(feature = "testing")]
-pub(crate) const MESSAGE_ID: &str = "Nats-Msg-Id";
-#[cfg(feature = "testing")]
-pub(crate) const EXPECTED_LAST_SEQUENCE: &str = "Nats-Expected-Last-Sequence";
-#[cfg(feature = "testing")]
-pub(crate) const EXPECTED_LAST_SUBJECT_SEQUENCE: &str = "Nats-Expected-Last-Subject-Sequence";
-#[cfg(feature = "testing")]
-pub(crate) const EXPECTED_LAST_MESSAGE_ID: &str = "Nats-Expected-Last-Msg-Id";
-#[cfg(feature = "testing")]
-pub(crate) const EXPECTED_STREAM: &str = "Nats-Expected-Stream";
-
 /// What one `JetStream` publish states about itself, over and above its subject and payload.
 ///
 /// Every field is optional, and a call carries only what it set. These are protocol fields the
 /// server reads, not headers of the application: a deduplication id, and the three expectations
-/// that hold an optimistic-concurrency chain together.
+/// that hold an optimistic-concurrency chain together. A `Nats-` header set by name does none of
+/// this: it travels in lowercase, which the server does not read.
 ///
 /// A publish that violates an expectation is refused by the stream, and the publish returns
 /// [`NatsError::JetStream`]. That is the point of stating one: the writer learns that the stream
@@ -206,27 +193,6 @@ impl PartialEq for OnStatus {
 impl Eq for OnStatus {}
 
 impl JetStreamOptions {
-    /// Writes the fields this value set as the `JetStream` protocol headers a server reads.
-    ///
-    /// The real publisher lets `async-nats` write them; the in-process transport has no such
-    /// builder, so it writes the same headers itself, and its stream reads them as a server
-    /// does.
-    #[cfg(feature = "testing")]
-    pub(crate) fn write_headers(&self, headers: &mut HeaderMap) {
-        if let Some(id) = &self.message_id {
-            headers.insert(MESSAGE_ID, id.clone());
-        }
-        if let Some(sequence) = self.expect_last_sequence {
-            headers.insert(EXPECTED_LAST_SEQUENCE, sequence.to_string());
-        }
-        if let Some(sequence) = self.expect_last_subject_sequence {
-            headers.insert(EXPECTED_LAST_SUBJECT_SEQUENCE, sequence.to_string());
-        }
-        if let Some(id) = &self.expect_last_message_id {
-            headers.insert(EXPECTED_LAST_MESSAGE_ID, id.clone());
-        }
-    }
-
     /// Writes the fields this value set onto one outgoing `JetStream` message.
     pub(crate) fn apply(&self, mut message: PublishMessage) -> PublishMessage {
         if let Some(id) = &self.message_id {
@@ -416,15 +382,6 @@ impl JetStreamPublish {
         match &self.stream {
             Some(stream) => message.expected_stream(stream),
             None => message,
-        }
-    }
-
-    /// The same declaration as the protocol header a server reads. See
-    /// [`JetStreamOptions::write_headers`].
-    #[cfg(feature = "testing")]
-    pub(crate) fn write_headers(&self, headers: &mut HeaderMap) {
-        if let Some(stream) = &self.stream {
-            headers.insert(EXPECTED_STREAM, stream.clone());
         }
     }
 }
@@ -669,9 +626,9 @@ impl JetStreamPublisher {
 
 #[cfg(feature = "testing")]
 impl JetStreamPublisher {
-    /// The in-process publish: the client's half is writing the protocol headers, and the
-    /// in-process stream reads them as a server does. What the client refuses before it takes
-    /// the message comes back with the refusal, as it does from the client.
+    /// The in-process publish: the client's own builder writes the protocol headers, and the
+    /// in-process stream reads them off the wire as a server does. What the client refuses before
+    /// it takes the message comes back with the refusal, as it does from the client.
     fn publish_in_process<'msg>(
         &self,
         bus: &Bus,
@@ -684,18 +641,19 @@ impl JetStreamPublisher {
         if let Err(error) = headers_to_nats(msg.headers()) {
             return Err(refused(error, msg));
         }
-        let (subject, payload, mut headers) = msg.into_parts();
-        self.policy.write_headers(&mut headers);
+        let (subject, payload, headers) = msg.into_parts();
+        let mut stated = self.policy.apply(PublishMessage::build());
         if let Some(options) = options {
-            options.write_headers(&mut headers);
+            stated = options.apply(stated);
         }
+        let directives = stated.outbound_message("").headers;
         let stored = bus
             .publish(
                 subject,
                 payload.freeze(),
                 &headers,
                 None,
-                PublishMode::JetStream,
+                PublishMode::JetStream(directives.as_ref()),
                 Origin::Connection,
             )
             .map_err(consumed)?

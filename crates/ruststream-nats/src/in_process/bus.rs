@@ -3,19 +3,22 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::{self, Debug, Formatter};
-use std::str::from_utf8;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use async_nats::header::{
+    NATS_EXPECTED_LAST_MESSAGE_ID, NATS_EXPECTED_LAST_SEQUENCE,
+    NATS_EXPECTED_LAST_SUBJECT_SEQUENCE, NATS_EXPECTED_STREAM, NATS_MESSAGE_ID,
+};
 use async_nats::jetstream::consumer::DeliverPolicy;
 use async_nats::jetstream::context::{
     PublishError as StreamError, PublishErrorKind as StreamErrorKind,
 };
 use async_nats::jetstream::stream::{ConsumerError, ConsumerErrorKind};
 use async_nats::{
-    PublishError as ClientError, PublishErrorKind as ClientErrorKind, RequestError,
-    RequestErrorKind,
+    HeaderName, HeaderValue, PublishError as ClientError, PublishErrorKind as ClientErrorKind,
+    RequestError, RequestErrorKind,
 };
 use bytes::Bytes;
 use ruststream::testing::Coordinator;
@@ -29,10 +32,6 @@ use super::subject::{SubjectPattern, check_publish};
 use crate::consumer::{DEFAULT_ACK_WAIT, NamedSettings, warn_filter_moved};
 use crate::convert::headers_to_nats;
 use crate::error::NatsError;
-use crate::jetstream::{
-    EXPECTED_LAST_MESSAGE_ID, EXPECTED_LAST_SEQUENCE, EXPECTED_LAST_SUBJECT_SEQUENCE,
-    EXPECTED_STREAM, MESSAGE_ID,
-};
 
 /// The largest message a server takes unless it is configured otherwise, headers included.
 const MAX_PAYLOAD: usize = 1024 * 1024;
@@ -60,10 +59,13 @@ pub(crate) enum Origin {
 
 /// How a publish is made: plainly, or through the `JetStream` API, which requires a stream and
 /// reports a refusal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PublishMode {
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PublishMode<'a> {
     Core,
-    JetStream,
+    /// With the protocol headers the typed settings state, under the names the client writes.
+    /// They alone direct a stream: a header the application set by name is stored lowercase,
+    /// which a server does not read.
+    JetStream(Option<&'a async_nats::HeaderMap>),
 }
 
 /// Where a stream stored a message.
@@ -159,15 +161,11 @@ impl Stream {
     /// window is acknowledged and not stored, and a stated expectation that does not hold
     /// refuses the message. The sequences are checked before the window, so a repeat that states a
     /// stale one is refused; the last message id is checked after it.
-    fn store(
-        &mut self,
-        message: &async_nats::Message,
-        headers: &HeaderMap,
-    ) -> Result<Stored, StreamError> {
+    fn store(&mut self, message: &async_nats::Message) -> Result<Stored, StreamError> {
         let now = Instant::now();
         self.message_ids
             .retain(|_, (_, at)| now.duration_since(*at) < DUPLICATE_WINDOW);
-        if let Some(expected) = number(headers, EXPECTED_LAST_SEQUENCE)?
+        if let Some(expected) = sequence_directive(message, NATS_EXPECTED_LAST_SEQUENCE)
             && expected != self.last_sequence
         {
             return Err(StreamError::with_source(
@@ -176,7 +174,7 @@ impl Stream {
             ));
         }
         let subject = message.subject.as_str();
-        if let Some(expected) = number(headers, EXPECTED_LAST_SUBJECT_SEQUENCE)? {
+        if let Some(expected) = sequence_directive(message, NATS_EXPECTED_LAST_SUBJECT_SEQUENCE) {
             let last = self.subject_sequences.get(subject).copied().unwrap_or(0);
             if expected != last {
                 return Err(StreamError::with_source(
@@ -185,7 +183,7 @@ impl Stream {
                 ));
             }
         }
-        let message_id = text(headers, MESSAGE_ID);
+        let message_id = directive(message, NATS_MESSAGE_ID).map(str::to_owned);
         if let Some(id) = &message_id
             && let Some((sequence, _)) = self.message_ids.get(id)
         {
@@ -195,8 +193,8 @@ impl Stream {
                 duplicate: true,
             });
         }
-        if let Some(expected) = text(headers, EXPECTED_LAST_MESSAGE_ID)
-            && self.last_message_id.as_deref() != Some(expected.as_str())
+        if let Some(expected) = directive(message, NATS_EXPECTED_LAST_MESSAGE_ID)
+            && self.last_message_id.as_deref() != Some(expected)
         {
             return Err(StreamError::with_source(
                 StreamErrorKind::WrongLastMessageId,
@@ -266,21 +264,19 @@ impl Stream {
     }
 }
 
-fn text(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get(name)
-        .and_then(|value| from_utf8(value).ok())
-        .map(str::to_owned)
+/// What `message` states under the protocol header `name`, spelled exactly: a server reads no
+/// other casing, and takes an empty value for none.
+fn directive(message: &async_nats::Message, name: HeaderName) -> Option<&str> {
+    message
+        .headers
+        .as_ref()
+        .and_then(|headers| headers.get(name))
+        .map(HeaderValue::as_str)
+        .filter(|value| !value.is_empty())
 }
 
-fn number(headers: &HeaderMap, name: &str) -> Result<Option<u64>, StreamError> {
-    text(headers, name)
-        .map(|value| {
-            value.trim().parse().map_err(|_| {
-                StreamError::with_source(StreamErrorKind::Other, format!("invalid {name}: {value}"))
-            })
-        })
-        .transpose()
+fn sequence_directive(message: &async_nats::Message, name: HeaderName) -> Option<u64> {
+    directive(message, name).and_then(|value| value.parse().ok())
 }
 
 #[derive(Default)]
@@ -672,29 +668,40 @@ impl Bus {
         payload: Bytes,
         headers: &HeaderMap,
         reply: Option<&str>,
-        mode: PublishMode,
+        mode: PublishMode<'_>,
     ) -> Result<async_nats::Message, NatsError> {
         check_publish(subject).map_err(|err| match mode {
             PublishMode::Core => NatsError::Publish(Box::new(ClientError::with_source(
                 ClientErrorKind::InvalidSubject,
                 err,
             ))),
-            PublishMode::JetStream => NatsError::Publish(Box::new(StreamError::with_source(
+            PublishMode::JetStream(_) => NatsError::Publish(Box::new(StreamError::with_source(
                 StreamErrorKind::Other,
                 err,
             ))),
         })?;
-        let wire = headers_to_nats(headers)?;
-        let header_length = if headers.is_empty() {
-            0
-        } else {
+        let mut wire = headers_to_nats(headers)?;
+        if let PublishMode::JetStream(Some(directives)) = mode {
+            let wire = wire.get_or_insert_with(async_nats::HeaderMap::new);
+            for (name, values) in directives.iter() {
+                for value in values {
+                    wire.insert(name.clone(), value.clone());
+                }
+            }
+        }
+        let header_length = wire.as_ref().map_or(0, |wire| {
             // `NATS/1.0\r\n`, one `name: value\r\n` per header, and the closing `\r\n`.
-            10 + headers
+            10 + wire
                 .iter()
-                .map(|(name, value)| name.len() + 2 + value.len() + 2)
+                .flat_map(|(name, values)| {
+                    let name: &str = name.as_ref();
+                    values
+                        .iter()
+                        .map(move |value| name.len() + 2 + value.as_str().len() + 2)
+                })
                 .sum::<usize>()
                 + 2
-        };
+        });
         let length = header_length + payload.len();
         if length > MAX_PAYLOAD {
             let limit =
@@ -704,7 +711,7 @@ impl Bus {
                     ClientErrorKind::MaxPayloadExceeded,
                     limit,
                 )),
-                PublishMode::JetStream => Box::new(StreamError::with_source(
+                PublishMode::JetStream(_) => Box::new(StreamError::with_source(
                     StreamErrorKind::MaxPayloadExceeded,
                     limit,
                 )),
@@ -724,9 +731,8 @@ impl Bus {
     /// Publishes a message: every matching subscription receives it as the server routes it,
     /// and a stream whose consumer reads the subject stores it.
     ///
-    /// A plain publish that a stream refuses (a stated expectation that does not hold) still
-    /// reaches the Core subscriptions and is simply not stored, as on a server, where nobody is
-    /// told. A `JetStream` publish requires a stream and reports the refusal instead.
+    /// A plain publish states no expectation, so no stream refuses it. A `JetStream` publish
+    /// requires a stream and reports a refusal.
     ///
     /// # Errors
     ///
@@ -738,7 +744,7 @@ impl Bus {
         payload: Bytes,
         headers: &HeaderMap,
         reply: Option<&str>,
-        mode: PublishMode,
+        mode: PublishMode<'_>,
         origin: Origin,
     ) -> Result<Option<Stored>, NatsError> {
         self.ensure_live(subject)?;
@@ -750,34 +756,37 @@ impl Bus {
         // publish that passed the first check cannot land on a closed bus.
         self.ensure_live(subject)?;
         let capturing = state.capturing(subject);
-        let expected = text(headers, EXPECTED_STREAM);
-        let target = match (&expected, capturing) {
-            (Some(expected), Some(index)) if state.streams[index].name != *expected => Err(
+        let expected = directive(&message, NATS_EXPECTED_STREAM);
+        let target = match (expected, capturing) {
+            (Some(expected), Some(index)) if state.streams[index].name != expected => Err(
                 StreamError::with_source(StreamErrorKind::Other, "expected stream does not match"),
             ),
             // A stream the bus knows serves the subjects its consumers read: naming it does not
             // make it take another one, and the server refuses such a publish. A stream no
             // consumer has named yet is taken at its word.
             (Some(expected), None) if state.knows(expected) => Ok(None),
-            (Some(expected), None) => Ok(Some(expected.clone())),
+            (Some(expected), None) => Ok(Some(expected.to_owned())),
             (_, Some(index)) => Ok(Some(state.streams[index].name.clone())),
             (None, None) => Ok(None),
         };
-        let stored = target.and_then(|target| match target {
-            Some(stream) => state.stream_mut(&stream).store(&message, headers).map(Some),
-            None if mode == PublishMode::Core => Ok(None),
-            None => Err(StreamError::new(StreamErrorKind::StreamNotFound)),
-        });
-        let stored = match (stored, mode) {
-            (Ok(stored), _) => stored,
-            (Err(refusal), PublishMode::JetStream) => {
-                return Err(NatsError::JetStream(Box::new(refusal)));
+        let stored = target
+            .and_then(|target| match target {
+                Some(stream) => state.stream_mut(&stream).store(&message).map(Some),
+                None if matches!(mode, PublishMode::Core) => Ok(None),
+                None => Err(StreamError::new(StreamErrorKind::StreamNotFound)),
+            })
+            .map_err(|refusal| NatsError::JetStream(Box::new(refusal)))?;
+        let mut logged = headers.clone();
+        if let PublishMode::JetStream(Some(directives)) = mode {
+            for (name, values) in directives.iter() {
+                for value in values {
+                    let name: &str = name.as_ref();
+                    logged.insert(name.to_owned(), value.as_str().to_owned());
+                }
             }
-            (Err(_), PublishMode::Core) => None,
-        };
+        }
         state.log.entry(subject.to_owned()).or_default().push(
-            RawMessage::new(subject.to_owned(), message.payload.clone())
-                .with_headers(headers.clone()),
+            RawMessage::new(subject.to_owned(), message.payload.clone()).with_headers(logged),
         );
         let reaching = stored
             .as_ref()

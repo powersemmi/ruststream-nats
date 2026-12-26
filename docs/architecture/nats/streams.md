@@ -42,7 +42,9 @@ The headers of a message state what the server checks before storing it. `Nats-M
 message, and a repeat inside the stream's duplicate window (two minutes by default) is acknowledged
 as a duplicate and stored once. `Nats-Expected-Stream`, `Nats-Expected-Last-Sequence`,
 `Nats-Expected-Last-Subject-Sequence` and `Nats-Expected-Last-Msg-Id` make the server refuse the
-publish when the stream is not in the state the publisher expects.
+publish when the stream is not in the state the publisher expects. The `message_id` and `expect_*`
+steps of a publish and `expect_stream` of the publisher write them. A `Nats-*` header set by name
+does nothing, because it travels in lowercase.
 
 `ruststream-nats` creates no stream. A stream is created and configured with the `nats` CLI or the
 JetStream API, and a subscription finds it by name when the service starts.

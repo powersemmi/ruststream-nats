@@ -34,7 +34,7 @@ use crate::consumer::NamedSettings;
 use crate::{ConnectedNatsBroker, error::NatsError, subscriber::NatsSubscriber};
 
 /// Fetch window a `JetStream` pull consumer uses when the descriptor names none.
-const DEFAULT_PULL_EXPIRES: Duration = Duration::from_secs(5);
+pub(crate) const DEFAULT_PULL_EXPIRES: Duration = Duration::from_secs(5);
 
 /// A [`Duration`] that is known not to be zero.
 ///
@@ -141,7 +141,7 @@ pub enum SubscriptionPlan<'a> {
     JetStream {
         stream: &'a str,
         consumer: NamedSettings<'a>,
-        pull_expires: Duration,
+        pull_expires: Option<Duration>,
     },
 }
 
@@ -596,8 +596,9 @@ impl JetStreamSubject {
     }
 
     /// How long one fetch waits before delivering a partial (or retrying an empty) batch.
-    /// Defaults to 5 seconds. Has no effect on the per-message
-    /// [`Subscriber::stream`](ruststream::Subscriber::stream) path.
+    /// Defaults to 5 seconds, or to the consumer's `max_expires` where that is less; a value named
+    /// here above `max_expires` fails the first batch read and ends the batch stream. Has no
+    /// effect on the per-message [`Subscriber::stream`](ruststream::Subscriber::stream) path.
     ///
     /// How many messages a batch carries is not set here: the batch size travels with the
     /// registration (`b.include(handler.batch(nonzero!(6)))`) and reaches the fetch as the
@@ -702,9 +703,7 @@ impl Sealed for JetStreamSubject {
                 max_ack_pending: self.max_ack_pending,
                 deliver_policy: self.deliver_policy,
             },
-            pull_expires: self
-                .pull_expires
-                .map_or(DEFAULT_PULL_EXPIRES, NonZeroDuration::get),
+            pull_expires: self.pull_expires.map(NonZeroDuration::get),
         }
     }
 }
@@ -924,7 +923,7 @@ mod tests {
         assert_eq!(consumer.ack_wait, None);
         assert_eq!(consumer.max_ack_pending, None);
         assert_eq!(consumer.deliver_policy, None);
-        assert_eq!(pull_expires, DEFAULT_PULL_EXPIRES);
+        assert_eq!(pull_expires, None);
     }
 
     // What a reported address promises is that a publish there arrives, so a pattern the server
@@ -994,7 +993,7 @@ mod tests {
         assert_eq!(named.ack_wait, Some(Duration::from_secs(5)));
         assert_eq!(named.max_ack_pending, Some(64));
         assert_eq!(named.deliver_policy, Some(DeliverPolicy::New));
-        assert_eq!(pull_expires, Duration::from_millis(250));
+        assert_eq!(pull_expires, Some(Duration::from_millis(250)));
     }
 
     #[test]

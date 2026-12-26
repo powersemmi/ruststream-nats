@@ -585,7 +585,7 @@ impl ConnectedNatsBroker {
         subject: &str,
         stream_name: &str,
         named: NamedSettings<'_>,
-        pull_expires: Duration,
+        pull_expires: Option<Duration>,
     ) -> Result<NatsSubscriber, NatsError> {
         let connection = self.connection();
         connection.live_client(subject)?;

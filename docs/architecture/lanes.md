@@ -42,5 +42,6 @@ hands each Core message to one member, in the order the server picks. Subscripti
 consumer wait for an answer at once, across all its members.
 
 A [batch handler](../components/subscriptions/batches.md) takes up to the size the mount site
-names. On JetStream one batch is one fetch, closed early by `pull_expires`. On Core the batch is
+names. On JetStream one batch is one fetch (several under a consumer's `max_batch`), closed early
+by `pull_expires`. On Core the batch is
 assembled on the client and closes at the size or 10 milliseconds after its first message.

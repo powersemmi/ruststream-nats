@@ -6,16 +6,22 @@
 //!
 //! Skipped unless `NATS_TEST_URL` is set (see `integration_nats.rs` for how to run).
 
+use std::future::pending;
+use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::time::Duration;
 
-use futures::StreamExt;
-use ruststream::runtime::PublishExt;
-use ruststream::{BatchSubscriber, IncomingMessage, Settle, nonzero};
-use ruststream_nats::{JetStreamSubject, NatsPublish, NonZeroDuration};
+use async_nats::jetstream::consumer::pull;
+use async_nats::jetstream::stream::Config as StreamConfig;
+use futures::{FutureExt, StreamExt};
+use ruststream::runtime::{PublishExt, RustStreamError, SubscriptionEnd};
+use ruststream::{BatchSubscriber, ConnectedBroker, IncomingMessage, Settle, Subscriber};
+use ruststream_nats::prelude::*;
+use ruststream_nats::{NatsPublish, NonZeroDuration};
+use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
-use crate::fixtures::JetStreamFixture;
+use crate::fixtures::{JetStreamFixture, connect_or_skip, next_delivery};
 use crate::lent::Lent;
 use crate::raw::raw;
 
@@ -204,4 +210,266 @@ async fn batches_can_be_reentered() {
 
     drop(consumer);
     fx.teardown().await;
+}
+
+/// Puts a consumer with an operator's limits on the fixture's stream, for the descriptor of
+/// [`limited`] to read.
+async fn operators_limits(fx: &JetStreamFixture, limits: pull::Config) {
+    fx.connected
+        .jetstream()
+        .get_stream(&fx.stream)
+        .await
+        .expect("get_stream failed")
+        .create_consumer(pull::Config {
+            durable_name: Some("it-limits".to_owned()),
+            filter_subject: fx.subject(LEAF),
+            ..limits
+        })
+        .await
+        .expect("the operator's consumer was refused");
+}
+
+fn limited(fx: &JetStreamFixture) -> JetStreamSubject {
+    fx.consumer(LEAF).durable("it-limits")
+}
+
+/// The size of the first batch of at most `size` that a subscription to `descriptor` reads.
+async fn first_batch(
+    fx: &JetStreamFixture,
+    descriptor: JetStreamSubject,
+    size: NonZeroUsize,
+) -> usize {
+    let mut consumer = fx
+        .connected
+        .subscribe_with(descriptor)
+        .await
+        .expect("the start failed");
+    let batches = pin!(consumer.batches(size));
+    let mut batches = Lent::new(batches);
+    let batch = timeout(WAIT, batches.next())
+        .await
+        .expect("timed out waiting for batch")
+        .expect("stream ended")
+        .expect("batch error");
+    let len = batch.len();
+    for delivery in batch {
+        delivery.ack().await.expect("ack failed");
+    }
+    len
+}
+
+// The server refuses a pull for more than the consumer's `max_batch`, so a larger batch is
+// gathered from several pulls, and one that the stream cannot fill is handed over short.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_above_the_consumers_max_batch_is_gathered_from_several_pulls() {
+    for (area, published, expected) in [
+        ("maxfull", 30, 25),
+        ("maxshort", 15, 15),
+        ("maxexact", 20, 20),
+    ] {
+        let Some(fx) = JetStreamFixture::open("batch", area).await else {
+            return;
+        };
+        operators_limits(
+            &fx,
+            pull::Config {
+                max_batch: 10,
+                ..Default::default()
+            },
+        )
+        .await;
+        for i in 0..published {
+            fx.publish(LEAF, &[i]).await;
+        }
+
+        let len = first_batch(&fx, limited(&fx), nonzero!(25)).await;
+
+        assert_eq!(len, expected, "{published} published");
+        fx.teardown().await;
+    }
+}
+
+// Nothing more can arrive while the batch holds all the consumer may have unacknowledged, so the
+// batch is handed over without another pull.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_holding_max_ack_pending_asks_for_no_more() {
+    let Some(fx) = JetStreamFixture::open("batch", "maxheld").await else {
+        return;
+    };
+    operators_limits(
+        &fx,
+        pull::Config {
+            max_batch: 10,
+            max_ack_pending: 10,
+            ..Default::default()
+        },
+    )
+    .await;
+    for i in 0..30 {
+        fx.publish(LEAF, &[i]).await;
+    }
+    // On the subscription's own connection, so a request is seen before any answer to it.
+    let mut pulls = fx
+        .connected
+        .jetstream()
+        .client()
+        .subscribe(format!("$JS.API.CONSUMER.MSG.NEXT.{}.it-limits", fx.stream))
+        .await
+        .expect("subscribing to the pulls failed");
+
+    assert_eq!(first_batch(&fx, limited(&fx), nonzero!(25)).await, 10);
+
+    let mut requests = 0;
+    while pulls.next().now_or_never().flatten().is_some() {
+        requests += 1;
+    }
+    assert_eq!(requests, 1);
+    fx.teardown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_default_pull_expiry_is_cut_to_the_consumers_max_expires() {
+    let Some(fx) = JetStreamFixture::open("batch", "expires").await else {
+        return;
+    };
+    operators_limits(
+        &fx,
+        pull::Config {
+            max_expires: Duration::from_secs(2),
+            ..Default::default()
+        },
+    )
+    .await;
+    fx.publish(LEAF, b"one").await;
+
+    assert_eq!(first_batch(&fx, limited(&fx), nonzero!(5)).await, 1);
+    fx.teardown().await;
+}
+
+/// A `pull_expires` above the `max_expires` of 2 s that [`short_pulls`] puts on a consumer.
+fn named_too_long(descriptor: JetStreamSubject) -> JetStreamSubject {
+    descriptor.pull_expires(NonZeroDuration::from_secs(nonzero!(10)))
+}
+
+fn short_pulls() -> pull::Config {
+    pull::Config {
+        max_expires: Duration::from_secs(2),
+        ..Default::default()
+    }
+}
+
+// The number goes into the request of a batch only, so a single subscription reads on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_single_subscription_ignores_a_pull_expiry_above_max_expires() {
+    let Some(fx) = JetStreamFixture::open("batch", "single").await else {
+        return;
+    };
+    operators_limits(&fx, short_pulls()).await;
+    fx.publish(LEAF, b"one").await;
+
+    let mut consumer = fx
+        .connected
+        .subscribe_with(named_too_long(limited(&fx)))
+        .await
+        .expect("the start failed");
+    {
+        let mut messages = pin!(consumer.stream());
+        let delivery = next_delivery(&mut messages, WAIT).await;
+        assert_eq!(delivery.payload(), b"one");
+        delivery.ack().await.expect("ack failed");
+    }
+    fx.teardown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batches_with_a_pull_expiry_above_max_expires_fail_once_and_end() {
+    let Some(fx) = JetStreamFixture::open("batch", "tooslow").await else {
+        return;
+    };
+    operators_limits(&fx, short_pulls()).await;
+    fx.publish(LEAF, b"one").await;
+
+    let mut consumer = fx
+        .connected
+        .subscribe_with(named_too_long(limited(&fx)))
+        .await
+        .expect("the start failed");
+    {
+        let batches = pin!(consumer.batches(nonzero!(5)));
+        let mut batches = Lent::new(batches);
+        let Some(Err(refused)) = timeout(WAIT, batches.next()).await.expect("no answer") else {
+            panic!("a pull the server refuses was accepted");
+        };
+        let message = refused.to_string();
+        for part in ["it-limits", "max_expires", "2s", "10s"] {
+            assert!(message.contains(part), "no {part} in {message}");
+        }
+        let ended = timeout(WAIT, batches.next()).await.expect("no end");
+        assert!(ended.is_none(), "the stream goes on after the refusal");
+    }
+    // The limit itself is within the limit.
+    let named = limited(&fx).pull_expires(NonZeroDuration::from_secs(nonzero!(2)));
+    assert_eq!(first_batch(&fx, named, nonzero!(5)).await, 1);
+    fx.teardown().await;
+}
+
+const REFUSED_STREAM: &str = "IT_BATCH_REFUSED";
+const REFUSED_SUBJECT: &str = "it.batch.refused";
+
+#[derive(Debug, Outgoing, Serialize, Deserialize)]
+struct Order {
+    id: u64,
+}
+
+#[subscriber(
+    JetStreamSubject::new(REFUSED_SUBJECT, REFUSED_STREAM)
+        .durable("it-limits")
+        .pull_expires(NonZeroDuration::from_secs(nonzero!(10)))
+)]
+async fn reconcile(orders: &[Order]) -> HandlerOutcome {
+    let _ = orders.iter().map(|order| order.id).sum::<u64>();
+    HandlerOutcome::ack()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_under_fail_fast_stops_on_the_refused_batches() {
+    let Some((url, admin)) = connect_or_skip().await else {
+        return;
+    };
+    let jetstream = admin.jetstream();
+    let _ = jetstream.delete_stream(REFUSED_STREAM).await;
+    let stream = jetstream
+        .create_stream(StreamConfig {
+            name: REFUSED_STREAM.to_owned(),
+            subjects: vec![REFUSED_SUBJECT.to_owned()],
+            ..Default::default()
+        })
+        .await
+        .expect("create_stream failed");
+    stream
+        .create_consumer(pull::Config {
+            durable_name: Some("it-limits".to_owned()),
+            ..short_pulls()
+        })
+        .await
+        .expect("the operator's consumer was refused");
+
+    let service = RustStream::new(AppInfo::new("reconciliation", "0.1.0"))
+        .on_subscription_end(SubscriptionEnd::FailFast)
+        .with_broker(NatsBroker::new(url), |b| {
+            b.include(reconcile.batch(nonzero!(5)))
+        });
+    let stopped = timeout(WAIT, service.run_until(pending::<()>()))
+        .await
+        .expect("the service runs on");
+
+    jetstream
+        .delete_stream(REFUSED_STREAM)
+        .await
+        .expect("delete_stream failed");
+    admin.shutdown().await.expect("shutdown failed");
+    assert!(
+        matches!(&stopped, Err(RustStreamError::Dispatch(reason)) if reason.contains(REFUSED_SUBJECT)),
+        "{stopped:?}"
+    );
 }

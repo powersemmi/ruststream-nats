@@ -15,7 +15,8 @@
 //! What it models: subject matching with `*` and `>`; queue groups, keyed by name as the server
 //! keys them; request and reply, with the immediate "no responders"; streams that store what
 //! their consumers' filters place in them, with sequences, the deduplication window and the
-//! publish expectations; durable and ephemeral consumers with their deliver policy, their
+//! publish expectations; durable and ephemeral consumers with their deliver policy, the settings
+//! a later subscription of a durable keeps or changes, their
 //! metadata, negative acknowledgement, termination, delayed redelivery and the `ack_wait`
 //! redelivery of a delivery dropped unsettled. What belongs to the server and is left to the
 //! live mode: a stream's own subject list and its limits (a stream here stores what a consumer
@@ -42,6 +43,7 @@ pub(crate) use bus::{Bus, Origin, PublishMode, Settings};
 pub(crate) use delivery::{Consumer, Feed, JetStreamDelivery, Release};
 pub(crate) use routes::{Route, RouteBook};
 
+use crate::consumer::{NamedSettings, is_name};
 use crate::error::NatsError;
 use crate::subject::{NatsSubscription, SubscriptionPlan};
 use crate::subscriber::NatsSubscriber;
@@ -142,13 +144,6 @@ fn check_durable(name: &str) -> Result<(), NatsError> {
     ))))
 }
 
-fn is_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name
-            .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '.' | '*' | '>' | '/' | '\\'))
-}
-
 /// The route a live subscription the server accepted takes, for the harness's routing.
 pub(crate) fn route<S: NatsSubscription>(source: &S) -> Option<Route> {
     let subject = source.subject();
@@ -158,8 +153,12 @@ pub(crate) fn route<S: NatsSubscription>(source: &S) -> Option<Route> {
             .map(|pattern| Route::core(subject, pattern, queue_group)),
         SubscriptionPlan::JetStream {
             stream,
-            durable,
-            filter_subject,
+            consumer:
+                NamedSettings {
+                    durable,
+                    filter_subject,
+                    ..
+                },
             ..
         } => SubjectPattern::parse(filter_subject)
             .ok()
@@ -202,13 +201,13 @@ pub(crate) fn subscribe<S: NatsSubscription>(
             Ok(NatsSubscriber::in_process_core(subject.to_owned(), feed))
         }
         SubscriptionPlan::JetStream {
-            stream,
-            durable,
-            filter_subject,
-            ack_wait,
-            deliver_policy,
-            ..
+            stream, consumer, ..
         } => {
+            let NamedSettings {
+                durable,
+                filter_subject,
+                ..
+            } = consumer;
             check_stream(stream)?;
             if let Some(durable) = durable {
                 check_durable(durable)?;
@@ -221,16 +220,16 @@ pub(crate) fn subscribe<S: NatsSubscription>(
                     err,
                 )))
             })?;
-            book.record(Route::jetstream(subject, filter.clone(), stream, durable));
-            let (feed, requeue, consumer) = bus.subscribe_jetstream(ConsumerSpec {
+            let route = Route::jetstream(subject, filter.clone(), stream, durable);
+            let (feed, requeue, state) = bus.subscribe_jetstream(ConsumerSpec {
                 stream,
-                durable,
                 filter,
-                deliver_policy,
-            });
+                named: consumer,
+            })?;
+            book.record(route);
             Ok(NatsSubscriber::in_process_jetstream(
                 subject.to_owned(),
-                Consumer::new(feed, requeue, consumer, ack_wait),
+                Consumer::new(feed, requeue, state),
             ))
         }
     }

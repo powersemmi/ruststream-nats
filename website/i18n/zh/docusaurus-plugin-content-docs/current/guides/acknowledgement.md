@@ -61,7 +61,7 @@ JetStream 至少投递一次。
 
 ## 慢处理器与 `ack_wait` {/* #slow-handlers-and-ack_wait */}
 
-服务器等待结算的时间是 [`ack_wait`](../components/settlement/ack-wait.md)，描述符未另行指定时为 30 秒。
+服务器等待结算的时间是 [`ack_wait`](../components/settlement/ack-wait.md)，服务创建消费者时未指定其他值，则为 30 秒。
 超时后它再次投递消息，而第一个处理器可能仍在运行。
 `capture` 设为 60 秒，高于银行答复的最长时间。
 把 `ack_wait` 设得高于处理器的最坏耗时，两次投递就永远不会重叠。

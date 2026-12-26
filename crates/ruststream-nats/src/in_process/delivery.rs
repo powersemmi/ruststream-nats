@@ -107,16 +107,27 @@ pub(crate) struct ConsumerState {
     name: Arc<str>,
     sequence: AtomicU64,
     durable: bool,
+    /// In nanoseconds: a later subscription of a durable may name another one.
+    ack_wait: AtomicU64,
 }
 
 impl ConsumerState {
-    pub(crate) fn new(stream: &str, name: &str, durable: bool) -> Arc<Self> {
+    pub(crate) fn new(stream: &str, name: &str, durable: bool, ack_wait: Duration) -> Arc<Self> {
         Arc::new(Self {
             stream: Arc::from(stream),
             name: Arc::from(name),
             sequence: AtomicU64::new(0),
             durable,
+            ack_wait: AtomicU64::new(nanos(ack_wait)),
         })
+    }
+
+    pub(crate) fn set_ack_wait(&self, ack_wait: Duration) {
+        self.ack_wait.store(nanos(ack_wait), Ordering::Relaxed);
+    }
+
+    fn ack_wait(&self) -> Duration {
+        Duration::from_nanos(self.ack_wait.load(Ordering::Relaxed))
     }
 
     /// The group a durable consumer's subscriptions share; `None` for an ephemeral consumer,
@@ -129,12 +140,15 @@ impl ConsumerState {
     }
 }
 
+fn nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
 /// One subscription reading a `JetStream` consumer.
 pub(crate) struct Consumer {
     feed: Feed,
     requeue: DeliverySender,
     state: Arc<ConsumerState>,
-    ack_wait: Duration,
 }
 
 impl std::fmt::Debug for Consumer {
@@ -151,13 +165,11 @@ impl Consumer {
         feed: Feed,
         requeue: DeliverySender,
         state: Arc<ConsumerState>,
-        ack_wait: Duration,
     ) -> Self {
         Self {
             feed,
             requeue,
             state,
-            ack_wait,
         }
     }
 
@@ -189,7 +201,7 @@ impl Consumer {
                 bus: Arc::clone(&self.feed.bus),
                 requeue: self.requeue.clone(),
                 consumer: Arc::clone(&self.state),
-                ack_wait: self.ack_wait,
+                ack_wait: self.state.ack_wait(),
                 sequence: delivery.sequence,
                 delivered: delivery.delivered,
             }),

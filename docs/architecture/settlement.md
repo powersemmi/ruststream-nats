@@ -39,7 +39,7 @@ export const retries = {
   "atCap": "At the cap",
   "deadLetter": ["Dead-letter subject:", "the delivery", "published as it", "arrived"],
   "terminated": ["No dead letter:", "+TERM on JetStream,", "nothing more", "on Core"],
-  "lost": ["A Core copy waits for its delay inside the process:", "a stop before the timer fires loses it"],
+  "lost": ["A Core copy waits for its delay inside the process:", "a process that exits before the timer fires loses it"],
   "handled": "handled",
   "retries": "a retry",
   "belowCap": "below",

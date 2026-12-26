@@ -18,10 +18,10 @@ It adds [`NatsBroker`](./index.md), the descriptors [`CoreSubject`](../subscript
 The publish policies come under the names a mount site uses on every broker.
 `Publish` is [`NatsPublish`](../publishing/index.md), plain Core NATS publishing.
 [`JetStreamPublish`](../publishing/jetstream-publish/index.md) keeps its name, because JetStream is the concept and not this broker's word for one.
-`Publish` also makes requests, so the prelude carries the [`RequestReply`](../request-reply/index.md) capability and no separate `Request` policy.
-Two broker preludes in one file both bring a `Publish`, and such a file names the prefixed type from the crate root.
+`Request` is [`NatsRequest`](../request-reply/index.md), the policy of a slot that sends requests, and the prelude carries its [`Requester`](api:ruststream::Requester) capability.
+Two broker preludes in one file both bring a `Publish` and a `Request`, and such a file names the prefixed types from the crate root.
 
-A handler body bounds its slots with capability traits, such as `Out<impl Publisher>` or `Out<impl RequestReply>`, and names no broker type.
+A handler body bounds its slots with capability traits, such as `Out<impl Publisher>` or `Out<impl Requester>`, and names no broker type.
 The one exception is a body that sets a per-message JetStream setting, such as a message id.
 It needs [`JetStreamPublishSteps`](api:ruststream_nats::JetStreamPublishSteps) in scope and the slot bounded `Out<impl Publisher<Options = JetStreamOptions>, Marker>`, both from this prelude.
 The keys of the [JetStream context](../context/index.md) live in `ruststream_nats::context::keys`.

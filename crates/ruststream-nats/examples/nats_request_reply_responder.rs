@@ -1,9 +1,11 @@
-//! Answering a NATS request: the request carries its inbox in the `reply-to` header, and the
-//! responder publishes the answer to that subject through an injected slot.
+//! Responding to a NATS request: the request carries its inbox in the `reply-to` header, and the
+//! responder publishes the response to that subject through an injected slot.
 //!
 //! ```text
 //! cargo test --example nats_request_reply_responder --features testing
-//! cargo run --example nats_request_reply_responder -- run
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! nats() { docker run --rm --network container:ruststream-nats natsio/nats-box nats "$@"; }
+//! cargo run --example nats_request_reply_responder --features testing,ruststream/logging -- run
 //! nats request prices.quote '{"item":"lamp"}'
 //! ```
 
@@ -46,8 +48,10 @@ async fn quote_price(
         item: ask.item.clone(),
         cents: 250,
     };
-    if answers.message(&quote).to(inbox).publish().await.is_err() {
-        return HandlerOutcome::retry();
+    if let Err(err) = answers.message(&quote).to(inbox).publish().await {
+        // Core NATS redelivers nothing, and the requester's timeout ends its wait.
+        tracing::error!(item = %ask.item, %err, "the quote is lost");
+        return HandlerOutcome::drop();
     }
     HandlerOutcome::ack()
 }
@@ -111,6 +115,25 @@ mod tests {
             .assert_called_once()
             .assert_outcome(Outcome::Drop);
         tb.out::<Answers>().assert_not_called();
+        tb.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_inbox_the_client_refuses_drops_the_request() -> Result<(), Box<dyn Error>> {
+        let tb = TestApp::start(app()).await?;
+        let mut request = HeaderMap::new();
+        request.insert("reply-to", "no such inbox");
+        tb.broker::<NatsBroker>()
+            .message(&lamp())
+            .with_headers(request)
+            .publish()
+            .await?;
+
+        tb.broker::<NatsBroker>()
+            .subscriber("prices.quote")
+            .assert_called_once()
+            .assert_outcome(Outcome::Drop);
         tb.shutdown().await?;
         Ok(())
     }

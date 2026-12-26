@@ -20,10 +20,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use async_nats::connection::State;
 use async_nats::jetstream;
 use async_nats::jetstream::consumer::{PullConsumer, pull::Config as ConsumerConfig};
-use async_nats::{Client, ConnectOptions};
-#[cfg(feature = "testing")]
+use async_nats::{Client, ConnectOptions, RequestErrorKind};
 use bytes::Bytes;
 #[cfg(feature = "testing")]
 use ruststream::testing::{Coordinator, InProcess, TestableBroker};
@@ -33,6 +33,7 @@ use ruststream::{
 #[cfg(feature = "testing")]
 use ruststream::{OutgoingMessage, RawMessage};
 use tokio::runtime::Handle;
+use tokio::time::{Instant, timeout_at};
 
 #[cfg(feature = "testing")]
 use crate::in_process::{self, Bus, Origin, PublishMode, RouteBook};
@@ -401,26 +402,36 @@ impl ConnectedNatsBroker {
 
     /// A live publisher for `policy`.
     ///
-    /// [`NatsPublish`] pairs into the Core NATS publisher (request/reply included);
+    /// [`NatsPublish`] pairs into the Core NATS publisher, and [`NatsRequest`](crate::NatsRequest)
+    /// into the one that also sends requests;
     /// [`JetStreamPublish`](crate::JetStreamPublish) pairs into the `JetStream` publisher, which
-    /// awaits the stream's publish acknowledgement. Both are cheap to build and cheap to clone.
+    /// awaits the stream's publish acknowledgement. All are cheap to build and cheap to clone.
     ///
     /// # Examples
     ///
     /// ```no_run
     /// use std::error::Error;
     ///
-    /// use ruststream::{Broker, ConnectedBroker, OutgoingMessage};
-    /// use ruststream_nats::{JetStreamPublish, NatsBroker};
+    /// use ruststream::runtime::PublishExt;
+    /// use ruststream::{Broker, ConnectedBroker, Outgoing};
+    /// use ruststream_nats::{JetStreamPublish, JetStreamPublishSteps, NatsBroker};
+    /// use serde::Serialize;
+    ///
+    /// #[derive(Serialize, Outgoing)]
+    /// #[outgoing(name = "orders.created")]
+    /// struct Created {
+    ///     id: u64,
+    /// }
     ///
     /// // A one-off backfill: replay one order into the stream, outside any service.
     /// # async fn run() -> Result<(), Box<dyn Error>> {
     /// let connected = NatsBroker::new("nats://localhost:4222").connect().await?;
     /// let orders = connected.publisher(JetStreamPublish::default().expect_stream("ORDERS"));
-    /// let ack = orders
-    ///     .publish_ack(OutgoingMessage::new("orders.created", br#"{"id":7}"#), None)
+    /// orders
+    ///     .message(&Created { id: 7 })
+    ///     .status(|stored| tracing::info!(stream = %stored.stream, stored.sequence, "replayed"))
+    ///     .publish()
     ///     .await?;
-    /// tracing::info!(stream = %ack.stream, ack.sequence, "replayed");
     /// connected.shutdown().await?;
     /// # Ok(())
     /// # }
@@ -570,10 +581,10 @@ impl ConnectedNatsBroker {
                 .await
                 .map_err(|err| NatsError::Subscribe(Box::new(err)))?
         };
-        // Core `SUB` is written without waiting for the server, so without this round trip a
-        // producer on another connection can publish into a subscription the server has not
-        // registered yet and the message is simply lost. Startup pays one flush per subscription;
-        // the JetStream path needs none, its consumer creation is already a request/reply.
+        // Core `SUB` is only queued for the client's connection task, so a flush writes it before
+        // startup goes on. A flush waits for the write, not for the server: a producer on another
+        // connection can still publish before the server has registered the subscription. The
+        // JetStream path needs none, its consumer creation is already a request/reply.
         client
             .flush()
             .await
@@ -634,21 +645,96 @@ impl ConnectedBroker for ConnectedNatsBroker {
                 });
             }
         };
-        // Marked closed before draining: a publisher aliasing the connection must not slip a
-        // message into a connection that is already going away.
+        // Marked closed first: a publisher aliasing the connection must not slip a message into a
+        // connection that is already going away.
         connection.closed.store(true, Ordering::Release);
         let client = connection.client();
         let stats = client.statistics();
-        client
-            .drain()
-            .await
+        let connects = stats.connects.load(Ordering::Relaxed);
+        // The client's own patience with a server that does not answer. A timeout past the end of
+        // the clock is a client without one.
+        let now = Instant::now();
+        let deadline = client
+            .timeout()
+            .and_then(|patience| now.checked_add(patience))
+            .unwrap_or(now + STOP_BOUND);
+
+        // A publish and an acknowledgement are only queued for the client's connection task, so
+        // a process that ends now takes them with it. A flush returns once they are written, and
+        // never while the client is disconnected.
+        let written = match timeout_at(deadline, client.flush()).await {
+            Ok(flushed) => flushed.map_err(|err| NatsError::Shutdown(Box::new(err))),
+            Err(elapsed) => Err(NatsError::Shutdown(Box::new(elapsed))),
+        };
+        // Read before the confirmation, so the counters leave its own request and answer out.
+        let messages_sent = stats.out_messages.load(Ordering::Relaxed);
+        let messages_received = stats.in_messages.load(Ordering::Relaxed);
+        let unanswered = written.is_ok() && !confirm_received(client, deadline).await;
+        // Read right after the wait: no answer and no server means nothing says what arrived.
+        let lost = unanswered && client.connection_state() != State::Connected;
+        // A flush succeeds on the connection a reconnect opens, whatever the broken one dropped.
+        // The first connect of a client that retries it in the background had none before it.
+        let reconnected = stats.connects.load(Ordering::Relaxed) > connects.max(1);
+        // Queued after the round trip, since the drain ends the connection task without waiting
+        // for the server.
+        let drained = timeout_at(deadline, client.drain()).await;
+        written?;
+        if reconnected {
+            return Err(NatsError::Shutdown(
+                "the client reconnected during the stop, so the last messages may be lost".into(),
+            ));
+        }
+        if lost {
+            return Err(NatsError::Shutdown(
+                "the connection broke during the stop and did not come back, so the last messages \
+                 may be lost"
+                    .into(),
+            ));
+        }
+        drained
+            .map_err(|elapsed| NatsError::Shutdown(Box::new(elapsed)))?
             .map_err(|err| NatsError::Shutdown(Box::new(err)))?;
         Ok(ClosedNatsBroker {
-            messages_sent: stats.out_messages.load(Ordering::Relaxed),
-            messages_received: stats.in_messages.load(Ordering::Relaxed),
+            messages_sent,
+            messages_received,
             connects: stats.connects.load(Ordering::Relaxed),
         })
     }
+}
+
+/// How long a stop waits for a client that was given no request timeout.
+const STOP_BOUND: Duration = Duration::from_secs(10);
+
+/// How long a healthy server is given to answer a confirmation.
+const CONFIRM_BOUND: Duration = Duration::from_secs(3);
+
+/// The subject a confirmation is asked on. Every server answers it, with the account's `JetStream`
+/// summary or with "no responders" where there is no `JetStream`, and no service is bothered by it.
+/// An account that may not publish it gets no answer: the server logs a permissions violation at
+/// every stop, and the confirmation takes its whole bound.
+const CONFIRM_SUBJECT: &str = "$JS.API.INFO";
+
+/// Waits for the server to have what was written before this call. A server reads one connection
+/// in order, so an answer to a later request is that proof. Waits at most [`CONFIRM_BOUND`], and
+/// never past `deadline`. Returns whether the server answered.
+async fn confirm_received(client: &Client, deadline: Instant) -> bool {
+    let deadline = deadline.min(Instant::now() + CONFIRM_BOUND);
+    // Why not the write alone: a socket closed with incoming data under way answers with RST, and
+    // what was sent is lost.
+    let reason = match timeout_at(deadline, client.request(CONFIRM_SUBJECT, Bytes::new())).await {
+        Ok(Ok(_)) => return true,
+        Ok(Err(err)) if err.kind() == RequestErrorKind::NoResponders => return true,
+        Ok(Err(err)) => err.to_string(),
+        Err(elapsed) => elapsed.to_string(),
+    };
+    // No error by itself: an account that may not publish the subject gets no answer from a healthy
+    // server either.
+    tracing::warn!(
+        subject = CONFIRM_SUBJECT,
+        %reason,
+        "the server did not confirm the last messages sent before the stop"
+    );
+    false
 }
 
 // By-subject subscription capability: the runtime's default `Name` source resolves through this
@@ -788,7 +874,9 @@ mod tests {
             // A bare address, which the client also takes.
             ("nats.example.com:4222", "nats.example.com:4222"),
             ("nats://nats.example.com", "nats.example.com"),
-            // User and password.
+            // The document a service generates is meant to be published, so an address that
+            // authenticates the connection must not describe the server it reaches. User and
+            // password.
             (
                 "nats://alice:s3cret@nats.example.com:4222",
                 "nats.example.com:4222",
@@ -830,25 +918,5 @@ mod tests {
             !host.contains('@'),
             "the userinfo separator is gone: {host}"
         );
-    }
-
-    /// The document a service generates is meant to be published, so an address that
-    /// authenticates the connection must not describe the server it reaches.
-    #[test]
-    fn an_address_carrying_credentials_describes_a_server_without_them() {
-        for addr in [
-            "nats://alice:s3cret@nats.example.com:4222",
-            "nats://s3cret@nats.example.com:4222",
-        ] {
-            let host = NatsBroker::new(addr)
-                .describe_server()
-                .host
-                .expect("a networked broker states its host");
-
-            assert_eq!(host, "nats.example.com:4222");
-            assert!(!host.contains("s3cret"), "{addr} leaked {host:?}");
-            assert!(!host.contains("alice"), "{addr} leaked {host:?}");
-            assert!(!host.contains('@'), "{addr} leaked {host:?}");
-        }
     }
 }

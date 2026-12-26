@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! cargo test --example nats_subscriptions_name --features testing
-//! cargo run --example nats_subscriptions_name --features testing -- run
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! cargo run --example nats_subscriptions_name --features testing,ruststream/logging -- run
 //! ```
 
 use ruststream_nats::prelude::*;

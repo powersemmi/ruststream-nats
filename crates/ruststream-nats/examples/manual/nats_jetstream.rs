@@ -3,18 +3,20 @@
 //! the mount names the `JetStream` policy for the reply and the slot.
 //!
 //! ```text
+//! cargo test --example manual_nats_jetstream --features testing
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! nats() { docker run --rm --network container:ruststream-nats natsio/nats-box nats "$@"; }
 //! nats stream add ORDERS --subjects 'orders.*' --defaults
 //! nats stream add CONFIRMATIONS --subjects 'confirmations' --defaults
 //! nats stream add ARCHIVE --subjects 'archive.orders' --defaults
-//! cargo test --example manual_nats_jetstream --features testing
-//! cargo run --example manual_nats_jetstream -- run
+//! cargo run --example manual_nats_jetstream --features testing,ruststream/logging -- run
 //! ```
 
 use std::future::{Future, ready};
 use std::io;
 use std::process::ExitCode;
 
-use ruststream::OutgoingMessage;
+use ruststream::runtime::PublishExt;
 use ruststream::runtime::cli::run_main;
 use ruststream::schemars::JsonSchema;
 use ruststream_nats::JetStreamPublisher;
@@ -96,17 +98,20 @@ where
 // --8<-- [start:publish_ack]
 /// Seeds the first order and reports where the stream stored it.
 async fn seed(orders: JetStreamPublisher) -> io::Result<()> {
-    let ack = orders
-        .publish_ack(OutgoingMessage::new("orders.created", br#"{"id":1}"#), None)
+    orders
+        .message(&Order { id: 1 })
+        .to("orders.created")
+        .status(|stored| {
+            tracing::info!(
+                stream = %stored.stream,
+                sequence = stored.sequence,
+                duplicate = stored.duplicate,
+                "first order stored",
+            );
+        })
+        .publish()
         .await
-        .map_err(io::Error::other)?;
-    tracing::info!(
-        stream = %ack.stream,
-        sequence = ack.sequence,
-        duplicate = ack.duplicate,
-        "first order stored",
-    );
-    Ok(())
+        .map_err(io::Error::other)
 }
 // --8<-- [end:publish_ack]
 

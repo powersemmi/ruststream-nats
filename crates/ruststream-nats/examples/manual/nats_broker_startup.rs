@@ -86,6 +86,7 @@ impl MessageHeaders for Order {
 #[cfg(test)]
 mod tests {
     use std::error::Error;
+    use std::net::TcpListener;
     use std::time::{Duration, Instant};
 
     use async_nats::jetstream::stream::Config as StreamConfig;
@@ -110,24 +111,21 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unreachable_server_fails_startup_within_the_connection_timeout() {
-        if live::url("NATS_TEST_URL").is_none() {
-            return;
-        }
-        // Nothing listens on port 1, so the connect never completes.
+        // Accepts the connection and never greets, so only the connection timeout ends the connect.
+        let silent = TcpListener::bind("127.0.0.1:0").expect("a local port");
+        let url = format!("nats://{}", silent.local_addr().expect("a bound address"));
         let started = Instant::now();
-        let failed = TestApp::start_live(service(broker("nats://127.0.0.1:1")))
-            .await
-            .err();
+        let failed = TestApp::start_live(service(broker(&url))).await.err();
+        let elapsed = started.elapsed();
 
-        let failed = failed.expect("startup reached a server on port 1");
+        let failed = failed.expect("startup got past a server that says nothing");
         assert!(
             caused_by(&failed, |err| matches!(err, NatsError::Connect(_))),
             "{failed}"
         );
         assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "startup gave up after {:?}",
-            started.elapsed()
+            (Duration::from_secs(3)..Duration::from_secs(5)).contains(&elapsed),
+            "startup gave up after {elapsed:?}"
         );
     }
 

@@ -3,7 +3,10 @@
 //!
 //! ```text
 //! cargo test --example nats_subscriptions_core --features testing
-//! cargo run --example nats_subscriptions_core --features testing -- run
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! nats() { docker run --rm --network container:ruststream-nats natsio/nats-box nats "$@"; }
+//! nats stream add DEAD --subjects 'dead.*' --defaults
+//! cargo run --example nats_subscriptions_core --features testing,ruststream/logging -- run
 //! ```
 
 use std::time::Duration;
@@ -22,7 +25,8 @@ const RECHECK: Duration = Duration::from_secs(30);
 
 // --8<-- [start:descriptor]
 /// Books a cleared payment; one the bank has not cleared yet comes back in 30 seconds, as a copy
-/// published to `payments.captured` again.
+/// published to `payments.captured` again. The copy waits in the service's memory, so a process that
+/// exits before the delay is over loses it.
 #[subscriber(CoreSubject::new("payments.captured"))]
 async fn book(payment: &Payment) -> HandlerOutcome {
     if !payment.cleared {
@@ -35,10 +39,16 @@ async fn book(payment: &Payment) -> HandlerOutcome {
 
 #[ruststream::app]
 fn app() -> impl App {
-    RustStream::new(AppInfo::new("ledger", "0.1.0"))
-        .with_broker(NatsBroker::new("nats://localhost:4222"), |b| {
+    RustStream::new(AppInfo::new("ledger", "0.1.0")).with_broker(
+        NatsBroker::new("nats://localhost:4222"),
+        |b| {
+            // A payment still not cleared on its fifth delivery is set aside for a person; a stream
+            // over `dead.*` keeps it, see the retries guide.
             b.include(book)
-        })
+                .max_attempts(nonzero!(5u32))
+                .dead_letter("dead.payments")
+        },
+    )
 }
 // --8<-- [end:descriptor]
 
@@ -101,6 +111,33 @@ mod tests {
         tb.broker::<NatsBroker>()
             .subscriber("payments.captured")
             .assert_called(2)
+            .with(&payment);
+        tb.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_payment_never_cleared_is_dead_lettered() -> Result<(), Box<dyn Error>> {
+        let tb = TestApp::start(app()).await?;
+        let payment = Payment {
+            id: 3,
+            cleared: false,
+        };
+        tb.broker::<NatsBroker>()
+            .message(&payment)
+            .to("payments.captured")
+            .publish()
+            .await?;
+        for _ in 0..4 {
+            tb.advance(RECHECK).await?;
+        }
+
+        tb.broker::<NatsBroker>()
+            .subscriber("payments.captured")
+            .assert_called(5);
+        tb.broker::<NatsBroker>()
+            .published::<Payment>("dead.payments")
+            .assert_called_once()
             .with(&payment);
         tb.shutdown().await?;
         Ok(())

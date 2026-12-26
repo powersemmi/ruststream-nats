@@ -17,6 +17,10 @@ use std::future::{Future, ready};
 use std::sync::Arc;
 
 use async_nats::jetstream::Context;
+#[cfg(feature = "testing")]
+use async_nats::jetstream::context::{
+    PublishError as StreamError, PublishErrorKind as StreamErrorKind,
+};
 use async_nats::jetstream::message::PublishMessage;
 use bytes::BytesMut;
 #[cfg(feature = "testing")]
@@ -25,7 +29,8 @@ use ruststream::HeaderMap;
 use ruststream::asyncapi::{Binding, Bindings};
 use ruststream::runtime::{PublishBuilder, PublishSink};
 use ruststream::{
-    OutgoingMessage, PairError, PublishMessageError, PublishOutcome, PublishPolicy, Publisher, Take,
+    FromFramework, OutgoingMessage, PairError, PublishMessageError, PublishOutcome, PublishPolicy,
+    Publisher, Take,
 };
 #[cfg(feature = "asyncapi")]
 use serde::Serialize;
@@ -77,6 +82,7 @@ pub(crate) const EXPECTED_STREAM: &str = "Nats-Expected-Stream";
 /// # #[cfg(all(feature = "testing"))]
 /// # mod demo {
 /// use std::error::Error;
+/// use std::time::Duration;
 ///
 /// use ruststream::testing::TestApp;
 /// use ruststream_nats::prelude::*;
@@ -108,7 +114,9 @@ pub(crate) const EXPECTED_STREAM: &str = "Nats-Expected-Stream";
 ///         .publish()
 ///         .await;
 ///     if sent.is_err() {
-///         return HandlerOutcome::retry();
+///         // The order came over Core NATS, so it waits in the service's memory: a process
+///         // that exits before the delay is over loses it.
+///         return HandlerOutcome::retry_after(Duration::from_secs(5));
 ///     }
 ///     HandlerOutcome::ack()
 /// }
@@ -162,7 +170,40 @@ pub struct JetStreamOptions {
     pub expect_last_subject_sequence: Option<u64>,
     /// Requires the stream's last `Nats-Msg-Id` to be this.
     pub expect_last_message_id: Option<String>,
+    /// What reads the server's answer to this publish.
+    pub status: OnStatus,
 }
+
+/// What reads the server's answer to a publish, set by
+/// [`status`](JetStreamPublishSteps::status).
+///
+/// It says nothing about the message, so any two are equal: a test compares the options of a
+/// recorded publish without naming it.
+#[derive(Clone, Default)]
+pub struct OnStatus(Option<Arc<ReadStatus>>);
+
+type ReadStatus = dyn Fn(&PublishAck) + Send + Sync;
+
+impl OnStatus {
+    /// Hands the answer to `read`.
+    pub fn new(read: impl Fn(&PublishAck) + Send + Sync + 'static) -> Self {
+        Self(Some(Arc::new(read)))
+    }
+}
+
+impl Debug for OnStatus {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("OnStatus").field(&self.0.is_some()).finish()
+    }
+}
+
+impl PartialEq for OnStatus {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for OnStatus {}
 
 impl JetStreamOptions {
     /// Writes the fields this value set as the `JetStream` protocol headers a server reads.
@@ -255,6 +296,14 @@ pub trait JetStreamPublishSteps {
     /// Requires the stream's last `Nats-Msg-Id` to be `id`.
     #[must_use]
     fn expect_last_message_id(self, id: impl Into<String>) -> Self;
+
+    /// Hands the server's answer to `read` once the stream has stored this message: the stream it
+    /// landed in, its sequence there, and whether the deduplication window recognised it as a
+    /// duplicate. A publish the stream rejects fails, and `read` is not called.
+    ///
+    /// Setting it allocates once per call; a publish without it costs nothing more.
+    #[must_use]
+    fn status(self, read: impl Fn(&PublishAck) + Send + Sync + 'static) -> Self;
 }
 
 /// The bound on the sink's options type is what keeps these steps off a builder over any other
@@ -289,6 +338,13 @@ where
         self.options_mut()
             .get_or_insert_with(JetStreamOptions::default)
             .expect_last_message_id = Some(id.into());
+        self
+    }
+
+    fn status(mut self, read: impl Fn(&PublishAck) + Send + Sync + 'static) -> Self {
+        self.options_mut()
+            .get_or_insert_with(JetStreamOptions::default)
+            .status = OnStatus::new(read);
         self
     }
 }
@@ -467,8 +523,9 @@ const _: () = assert!(size_of::<JetStreamLink>() == size_of::<(Arc<NatsConnectio
 /// ```
 /// # mod demo {
 /// use std::io;
+/// use std::time::Duration;
 ///
-/// use ruststream::OutgoingMessage;
+/// use ruststream::runtime::PublishExt;
 /// use ruststream_nats::prelude::*;
 /// use serde::{Deserialize, Serialize};
 ///
@@ -486,6 +543,12 @@ const _: () = assert!(size_of::<JetStreamLink>() == size_of::<(Arc<NatsConnectio
 /// #[derive(Serialize, Outgoing)]
 /// #[outgoing(name = "archive.orders")]
 /// struct Archived {
+///     id: u64,
+/// }
+///
+/// #[derive(Serialize, Outgoing)]
+/// #[outgoing(name = "orders.created")]
+/// struct Created {
 ///     id: u64,
 /// }
 ///
@@ -511,7 +574,7 @@ const _: () = assert!(size_of::<JetStreamLink>() == size_of::<(Arc<NatsConnectio
 ///         .await
 ///         .is_err()
 ///     {
-///         return HandlerOutcome::retry();
+///         return HandlerOutcome::retry_after(Duration::from_secs(5));
 ///     }
 ///     HandlerOutcome::ack()
 /// }
@@ -524,14 +587,14 @@ const _: () = assert!(size_of::<JetStreamLink>() == size_of::<(Arc<NatsConnectio
 ///             b.after_startup(
 ///                 JetStreamPublish::default().expect_stream("ORDERS"),
 ///                 async move |publisher| -> io::Result<()> {
-///                     let ack = publisher
-///                         .publish_ack(
-///                             OutgoingMessage::new("orders.created", br#"{"id":1}"#),
-///                             None,
-///                         )
+///                     publisher
+///                         .message(&Created { id: 1 })
+///                         .status(|stored| {
+///                             tracing::info!(stream = %stored.stream, stored.sequence, "seeded");
+///                         })
+///                         .publish()
 ///                         .await
 ///                         .map_err(io::Error::other)?;
-///                     tracing::info!(stream = %ack.stream, ack.sequence, "seeded");
 ///                     Ok(())
 ///                 },
 ///             )
@@ -563,25 +626,8 @@ impl Debug for JetStreamPublisher {
 }
 
 impl JetStreamPublisher {
-    /// Publishes into the stream and returns the acknowledgement: the stream the message landed
-    /// in, its sequence there, and whether the deduplication window recognised it as a duplicate.
-    ///
-    /// [`Publisher::publish`] is this call with the acknowledgement discarded. `options` is what
-    /// this one message states about itself; pass `None` to publish on the policy alone.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`NatsError::Closed`] when the broker has shut down, [`NatsError::Publish`] when
-    /// the message cannot be sent, and [`NatsError::JetStream`] when the stream rejects it (no
-    /// such stream, or an expectation did not hold). A refusal raised before the client takes the
-    /// message (a shut-down broker, a header with no NATS form) hands the message back in the
-    /// error; once the client has the payload, it keeps it.
-    ///
-    /// # Cancel safety
-    ///
-    /// Not cancel-safe: dropping the future after the message is on the wire abandons the
-    /// acknowledgement, leaving the publish in an indeterminate state.
-    pub async fn publish_ack<'msg>(
+    /// Publishes into the stream and waits for its answer.
+    async fn store<'msg>(
         &self,
         msg: OutgoingMessage<'msg, BytesMut>,
         options: Option<&JetStreamOptions>,
@@ -654,9 +700,9 @@ impl JetStreamPublisher {
             )
             .map_err(consumed)?
             .ok_or_else(|| {
-                consumed(NatsError::JetStream(
-                    "no stream found for given subject".into(),
-                ))
+                consumed(NatsError::JetStream(Box::new(StreamError::new(
+                    StreamErrorKind::StreamNotFound,
+                ))))
             })?;
         Ok(PublishAck {
             stream: stored.stream,
@@ -677,12 +723,45 @@ impl Publisher for JetStreamPublisher {
 
     /// # Cancel safety
     ///
-    /// Not cancel-safe; see [`publish_ack`](Self::publish_ack).
-    async fn publish<'msg>(
+    /// Not cancel-safe: dropping the future after the message is on the wire abandons the
+    /// stream's answer, leaving the publish in an indeterminate state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NatsError::Closed`] when the broker has shut down, [`NatsError::Publish`] when
+    /// the message cannot be sent, and [`NatsError::JetStream`] when the stream rejects it (no
+    /// such stream, or an expectation did not hold). A refusal raised before the client takes the
+    /// message (a shut-down broker, a header with no NATS form) hands the message back in the
+    /// error; once the client has the payload, it keeps it.
+    async fn send<'msg>(
         &self,
         msg: OutgoingMessage<'msg, BytesMut>,
         options: Option<&Self::Options>,
+        _by: FromFramework,
     ) -> PublishOutcome<'msg, Self::Error, Take> {
-        self.publish_ack(msg, options).await.map(|_ack| ())
+        let answer = self.store(msg, options).await?;
+        if let Some(read) = options.and_then(|options| options.status.0.as_ref()) {
+            read(&answer);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{JetStreamOptions, OnStatus};
+
+    #[test]
+    fn options_compare_by_what_they_say_about_the_message() {
+        let named = JetStreamOptions {
+            message_id: Some("order-7".into()),
+            ..JetStreamOptions::default()
+        };
+        let asking = JetStreamOptions {
+            status: OnStatus::new(|_| {}),
+            ..named.clone()
+        };
+        assert_eq!(asking, named);
+        assert_ne!(asking, JetStreamOptions::default());
     }
 }

@@ -2,8 +2,8 @@
 //! `main` is written by hand.
 //!
 //! ```text
-//! docker run -p 4222:4222 nats -js
-//! cargo run --example manual_nats_core --features testing -- run
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! cargo run --example manual_nats_core --features testing,ruststream/logging -- run
 //! cargo test --example manual_nats_core --features testing
 //! ```
 

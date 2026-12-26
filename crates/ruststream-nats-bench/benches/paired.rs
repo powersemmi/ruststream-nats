@@ -86,9 +86,9 @@ use async_nats::jetstream::{Context as JetStreamContext, new as jetstream};
 use async_nats::{Client, ConnectOptions, Subject};
 use bytes::Bytes;
 use futures::StreamExt;
-use ruststream::runtime::RunningApp;
+use ruststream::runtime::{PublishExt, RunningApp};
 use ruststream::{
-    AckError, Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Settle, Subscriber,
+    AckError, Broker, ConnectedBroker, IncomingMessage, Outgoing, Serialized, Settle, Subscriber,
 };
 use ruststream_nats::prelude::*;
 use ruststream_nats::{ConnectedNatsBroker, NatsPublish, NatsPublisher, NatsSubscriber};
@@ -372,9 +372,15 @@ impl Feed for Client {
     }
 }
 
+/// A body as the run built it, published as it is.
+#[derive(Outgoing, Serialized)]
+struct Body(Bytes);
+
 impl Feed for NatsPublisher {
     async fn send(&self, subject: &Subject, body: &Bytes) {
-        self.publish(OutgoingMessage::new(subject.as_str(), body), None)
+        self.message(&Body(body.clone()))
+            .to(subject.as_str())
+            .publish()
             .await
             .expect("the server accepts the publish");
     }
@@ -578,9 +584,8 @@ async fn raw_core(url: &str, names: &Names, messages: usize) -> Sample {
         .subscribe(Subject::from(names.subject.clone()))
         .await
         .expect("the server accepts the subscription");
-    // The framework flushes after `SUB` for the same reason: the subscription is written without
-    // waiting for the server, and a publisher on another connection would otherwise reach the
-    // server first and the message would be dropped.
+    // As the framework does after `SUB`: the subscription is only queued until a flush writes it.
+    // The flush does not wait for the server to register it.
     client.flush().await.expect("the subscriber flushes");
 
     let run = Run::new(messages);

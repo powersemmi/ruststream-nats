@@ -16,6 +16,8 @@ check:
     # Its own leg follows.
     cargo clippy --workspace --exclude ruststream-nats-bench --all-targets --all-features -- -D warnings
     cargo clippy -p ruststream-nats-bench --all-targets -- -D warnings
+    # The suite without the `testing` feature, the second leg of `test-brokers`.
+    cargo clippy -p ruststream-nats --test suite -- -D warnings
     cargo check --workspace --exclude ruststream-nats-bench --all-targets --all-features
     cargo check --workspace --no-default-features
 
@@ -41,6 +43,12 @@ test-brokers: brokers-up
     NATS_TEST_URL=nats://127.0.0.1:4222 \
     RUSTSTREAM_REQUIRE_LIVE=1 \
         cargo test --workspace --all-features --tests -- --test-threads=1
+    # The build a service ships, without the `testing` feature.
+    NATS_TEST_URL=nats://127.0.0.1:4222 \
+    RUSTSTREAM_REQUIRE_LIVE=1 \
+        cargo test -p ruststream-nats --test suite -- --test-threads=1 \
+        integration_nats:: integration_nats_batch:: integration_nats_consumer:: \
+        integration_nats_retry:: integration_nats_shutdown:: publish_allocations::
 
 # What this crate costs over the async-nats client it wraps: one scenario run as a RustStream
 # service and as a hand-written loop, against the stand the tests use. On demand only - it takes

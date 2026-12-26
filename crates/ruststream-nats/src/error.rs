@@ -24,12 +24,14 @@ pub enum NatsError {
     #[error("nats jetstream error: {0}")]
     JetStream(#[source] Box<dyn StdError + Send + Sync>),
 
-    /// Draining the connection during
-    /// [`shutdown`](ruststream::ConnectedBroker::shutdown) failed.
+    /// During [`shutdown`](ruststream::ConnectedBroker::shutdown) the last messages could not be
+    /// written, the client reconnected meanwhile, the server did not confirm them and the client
+    /// is disconnected, or the connection could not be drained.
     #[error("nats shutdown error: {0}")]
     Shutdown(#[source] Box<dyn StdError + Send + Sync>),
 
-    /// A request / reply operation timed out before a reply was received.
+    /// The time of a request ran out before the client took it, or, for the deprecated
+    /// `RequestReply::request`, before a response came.
     #[error("nats request timed out")]
     RequestTimeout,
 
@@ -50,4 +52,11 @@ pub enum NatsError {
     /// string the caller supplies, often from configuration.
     #[error("invalid subscribe options: {0}")]
     InvalidOptions(String),
+}
+
+impl NatsError {
+    /// The server's report on a request whose subject nobody serves.
+    pub(crate) fn no_responders() -> Self {
+        Self::Publish("no responders".into())
+    }
 }

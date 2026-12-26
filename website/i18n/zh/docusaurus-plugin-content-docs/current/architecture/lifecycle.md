@@ -32,9 +32,9 @@ export const words = {
 
 `new` 不做任何 I/O，所以服务的构建器保持同步。它接受一个地址或以逗号分隔的地址列表，[`with_options`](../components/broker/connect-options.md) 附加 `async-nats` 的连接选项。运行时在应用启动时连接 Broker。connect 用这些选项拨号。服务器不可达时，启动以 `NatsError::Connect` 失败。
 
-每个订阅的[描述符](../components/subscriptions/index.md)针对已连接的 Broker 解析一次。Core 订阅发送 `SUB`，然后等待一次 flush 往返。到那时服务器已经登记了这个订阅，所以另一个连接上的生产者不会把消息发布到空当里。JetStream 订阅按名字查找它的流，并创建它的拉取消费者，这两个请求都由服务器应答。流不存在时，启动以 `NatsError::JetStream` 失败。
+每个订阅的[描述符](../components/subscriptions/index.md)针对已连接的 Broker 解析一次。Core 订阅发送 `SUB`，并等到它写入连接为止，不等待服务器确认。另一个连接上的生产者可能在服务器登记这个订阅之前就发布消息，这样的消息不会送达该订阅。JetStream 订阅按名字查找它的流，并创建它的拉取消费者，这两个请求都由服务器应答。流不存在时，启动以 `NatsError::JetStream` 失败。
 
-[关闭](../components/broker/shutdown.md)先把连接标为已关闭，这样共用这个连接的发布者就无法再塞进一条消息。然后它排空客户端：订阅停止，已经发布的内容被刷出，连接关闭。[`ClosedNatsBroker`](api:ruststream_nats::ClosedNatsBroker) 携带客户端的计数器：发送的消息数、接收的消息数和连接次数。
+[关闭](../components/broker/shutdown.md)先把连接标为已关闭，这样共用这个连接的发布者就无法再塞进一条消息。然后它等待服务器收到已经发布和确认的内容，再排空客户端：订阅停止，连接关闭。[`ClosedNatsBroker`](api:ruststream_nats::ClosedNatsBroker) 携带客户端的计数器：发送的消息数、接收的消息数和连接次数。
 
 关闭之前配对的发布者是关闭收不回的句柄。它返回 `NatsError::Closed`，并附上它被要求发布到的 subject。
 

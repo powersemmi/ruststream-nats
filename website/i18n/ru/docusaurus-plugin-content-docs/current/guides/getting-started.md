@@ -131,7 +131,7 @@ cargo test
 | `client.queue_subscribe` | [`CoreSubject::queue_group`](../components/subscriptions/queue-group.md) ([Субъекты, шаблоны и очереди](subjects-and-queue-groups.md)) |
 | `serde_json::from_slice(&message.payload)` | тип параметра обработчика, который декодирует кодек |
 | `client.publish` | ответ или параметр `Out`, отправленный через политику [`Publish`](../components/publishing/index.md) |
-| `client.request` | [`request`](../components/request-reply/index.md) на слоте `Out<impl RequestReply, _>` ([Запрос и ответ](request-reply.md)) |
+| `client.request` | [`.message(..).request()`](../components/request-reply/index.md) на слоте `Out<impl Requester, _>` ([Запрос и ответ](request-reply.md)) |
 | `create_consumer` на стриме и цикл `messages()` | [`JetStreamSubject`](../components/subscriptions/jetstream-subject.md) ([Стримы и консьюмеры](streams-and-consumers.md)) |
 | `message.ack()`, `AckKind::Nak`, `AckKind::Term` | исход обработчика: `ack`, `retry`, `retry_after`, `drop` ([Подтверждение и гарантии доставки](acknowledgement.md)) |
 | `jetstream.publish` и его подтверждение | [`JetStreamPublish`](../components/publishing/jetstream-publish/index.md) ([Публикация в стримы](publishing-to-streams.md)) |

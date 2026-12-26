@@ -15,7 +15,7 @@ This site holds the guides, one page per component and the architecture of the c
 - [Acknowledgement and delivery guarantees](https://powersemmi.github.io/ruststream-nats/latest/guides/acknowledgement/): JetStream deliveries settled by the handler's outcome, `ack_wait` for slow handlers, redeliveries, and what Core NATS promises
 - [Publishing to streams](https://powersemmi.github.io/ruststream-nats/latest/guides/publishing-to-streams/): replies and messages stored in streams, a repeat stored once by its message id, and a write from a stale version refused
 - [Retries and dead letters](https://powersemmi.github.io/ruststream-nats/latest/guides/retries/): a retry now or later, the attempt cap and a dead-letter stream, on a stream, a subject or a pattern
-- [Request-reply](https://powersemmi.github.io/ruststream-nats/latest/guides/request-reply/): a request to another service and its answer, responders on the request's inbox, timeouts, no responders and scaled responders
+- [Request-reply](https://powersemmi.github.io/ruststream-nats/latest/guides/request-reply/): a request to another service and its response, responders on the request's inbox, timeouts, no responders and scaled responders
 - [Testing a NATS service](https://powersemmi.github.io/ruststream-nats/latest/guides/testing/): `TestApp` on the production app with streams, replies and delays, and the same test against a NATS server
 - [Connecting to production](https://powersemmi.github.io/ruststream-nats/latest/guides/production/): several servers, a `.creds` file, TLS with the cluster's certificate authority, and a test of the configuration
 
@@ -54,9 +54,9 @@ This site holds the guides, one page per component and the architecture of the c
 - [expect_stream](https://powersemmi.github.io/ruststream-nats/latest/components/publishing/jetstream-publish/expect-stream/): the stream a publisher's subjects must be stored by
 - [message_id](https://powersemmi.github.io/ruststream-nats/latest/components/publishing/jetstream-publish/message-id/): `Nats-Msg-Id`, so a repeat inside the deduplication window is stored once
 - [Expectations](https://powersemmi.github.io/ruststream-nats/latest/components/publishing/jetstream-publish/expectations/): a publish the stream refuses unless it is still at the position the writer saw
-- [publish_ack](https://powersemmi.github.io/ruststream-nats/latest/components/publishing/jetstream-publish/publish-ack/): the stream's acknowledgement: the stream, the sequence and the duplicate flag
-- [RequestReply](https://powersemmi.github.io/ruststream-nats/latest/components/request-reply/): `request` on the Core publisher, answered on an inbox or timed out
-- [Responders](https://powersemmi.github.io/ruststream-nats/latest/components/request-reply/responders/): a handler that answers on the inbox the `reply-to` header carries
+- [status](https://powersemmi.github.io/ruststream-nats/latest/components/publishing/jetstream-publish/publish-ack/): the publish step that reads the stream's acknowledgement: the stream, the sequence and the duplicate flag
+- [Requester](https://powersemmi.github.io/ruststream-nats/latest/components/request-reply/): `.request()` on a slot bound to `Request`, the response on an inbox of its own, or a `RequestError`
+- [Responders](https://powersemmi.github.io/ruststream-nats/latest/components/request-reply/responders/): a handler that responds on the inbox the `reply-to` header carries
 - [NATS bindings](https://powersemmi.github.io/ruststream-nats/latest/components/asyncapi/): the NATS parts of the AsyncAPI document behind the `asyncapi` feature
 - [Server](https://powersemmi.github.io/ruststream-nats/latest/components/asyncapi/server/): the host and port of each address, never a credential
 - [Channels](https://powersemmi.github.io/ruststream-nats/latest/components/asyncapi/channels/): a consumer's and a stream-bound publisher's settings under `x-ruststream-jetstream`

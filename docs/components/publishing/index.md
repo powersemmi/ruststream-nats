@@ -17,7 +17,7 @@ A publish returns once the message is queued on the connection.
 The server delivers it to the subscribers connected at that moment, and a subject nobody reads drops it without an error.
 A publish fails when the client refuses the message: a header with no NATS form, a payload over the server's limit, or a connection the broker already shut down, which reports [`NatsError::Closed`](api:ruststream_nats::NatsError::Closed).
 Core NATS has no per-message setting, so the publisher's options type is `()`.
-The same live publisher serves [requests](../request-reply/index.md).
+[Requests](../request-reply/index.md) go through the publisher of the `Request` policy, which also publishes.
 A message that has to be stored and acknowledged goes through [`JetStreamPublish`](./jetstream-publish/index.md).
 
 ## Example

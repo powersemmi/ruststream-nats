@@ -37,7 +37,7 @@ ruststream = { workspace = true, features = ["conformance", "testing", "macros",
 ruststream-example-suite = { git = "https://github.com/powersemmi/ruststream", branch = "main" }
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
 
 [dependencies]
 ruststream = { workspace = true, default-features = false }

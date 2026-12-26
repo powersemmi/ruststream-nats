@@ -4,7 +4,15 @@
 //! ```text
 //! NATS_SERVERS=tls://nats-1.example.com:4222,tls://nats-2.example.com:4222 \
 //! NATS_CREDS=/etc/nats/orders.creds NATS_CA=/etc/nats/ca.pem \
-//!     cargo run --example guide_production --features testing -- run
+//!     cargo run --example guide_production --features testing,ruststream/logging -- run
+//! ```
+//!
+//! The run line needs a cluster that serves TLS with a certificate signed by the authority in
+//! `NATS_CA`, a `.creds` file of one of its users, and the stream `ORDERS` storing
+//! `orders.placed`. The tests run the same service in process:
+//!
+//! ```text
+//! cargo test --example guide_production --features testing
 //! ```
 
 use std::path::PathBuf;

@@ -1,35 +1,55 @@
 //! The service of the Request-reply guide, written without the macros.
 //!
 //! ```text
-//! docker compose up -d
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! nats() { docker run --rm --network container:ruststream-nats natsio/nats-box nats "$@"; }
 //! nats stream add ORDERS --subjects 'orders.placed' --defaults
-//! cargo run --example manual_guide_request_reply --features testing -- run
+//! nats stream add DEAD --subjects 'dead.*' --defaults
+//! cargo run --example manual_guide_request_reply --features testing,ruststream/logging -- run
 //! nats pub orders.placed '{"id":1,"sku":"book"}'
 //! ```
 
 use std::process::ExitCode;
 use std::time::Duration;
 
-use ruststream::OutgoingMessage;
+use ruststream::runtime::RequestError;
 use ruststream::runtime::cli::run_main;
 use ruststream::schemars::JsonSchema;
 use ruststream_nats::prelude::*;
 use serde::{Deserialize, Serialize};
 
 // --8<-- [start:responder]
-/// What the orders service asks the pricing service.
+/// What the orders service requests from the pricing service.
 #[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[schemars(crate = "ruststream::schemars")]
-struct Ask {
+struct PriceRequest {
     sku: String,
 }
 
-/// The pricing service's answer, sent to the inbox of the request.
+/// The pricing service's response, sent to the inbox of the request.
 #[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[schemars(crate = "ruststream::schemars")]
 struct Price {
     sku: String,
     cents: u64,
+}
+
+impl OutgoingDestination for PriceRequest {
+    type Form = FixedName;
+
+    const DESTINATION: &'static str = "prices.quote";
+}
+
+impl MessageHeaders for PriceRequest {
+    type Contract = NoHeaders;
+}
+
+impl MessageInfo for PriceRequest {
+    const NAME: &'static str = "PriceRequest";
+}
+
+impl MessageResponse for PriceRequest {
+    type Response = Price;
 }
 
 impl OutgoingDestination for Price {
@@ -44,7 +64,7 @@ impl MessageInfo for Price {
     const NAME: &'static str = "Price";
 }
 
-/// The catalogue the pricing service answers from.
+/// The catalogue the pricing service responds from.
 fn price_of(sku: &str) -> Option<u64> {
     match sku {
         "book" => Some(1250),
@@ -53,48 +73,49 @@ fn price_of(sku: &str) -> Option<u64> {
     }
 }
 
-struct Answers;
+struct Responses;
 
-impl OutSlot for Answers {
-    const NAME: &'static str = "Answers";
+impl OutSlot for Responses {
+    const NAME: &'static str = "Responses";
     type Destination = Reads;
 }
 
-impl PublishedThrough<Answers> for Price {}
+impl PublishedThrough<Responses> for Price {}
 
 struct Quote;
 
-impl<Sent> Handle<Ask, (), Outs<(Sent,)>> for Quote
+impl<Sent> Handle<PriceRequest, (), Outs<(Sent,)>> for Quote
 where
-    Sent: OutEntry<Answers, Wire: Publisher>,
+    Sent: OutEntry<Responses, Wire: Publisher>,
 {
     async fn handle(
         &self,
-        ask: &Ask,
+        request: &PriceRequest,
         outs: &Outs<(Sent,)>,
         ctx: &mut Context<'_>,
     ) -> Result<(), HandlerOutcome> {
         let Some(inbox) = ctx.headers().reply_to().map(str::to_owned) else {
-            tracing::warn!(ask.sku, "a question without an inbox dropped");
+            tracing::warn!(request.sku, "a request without an inbox dropped");
             return Err(HandlerOutcome::drop());
         };
-        let Some(cents) = price_of(&ask.sku) else {
-            tracing::info!(ask.sku, "no price for the item, no answer");
+        let Some(cents) = price_of(&request.sku) else {
+            tracing::info!(request.sku, "no price for the item, no response");
             return Err(HandlerOutcome::drop());
         };
         let price = Price {
-            sku: ask.sku.clone(),
+            sku: request.sku.clone(),
             cents,
         };
-        if outs
-            .get(Answers)
+        if let Err(err) = outs
+            .get(Responses)
             .message(&price)
             .to(inbox)
             .publish()
             .await
-            .is_err()
         {
-            return Err(HandlerOutcome::retry());
+            // Core NATS redelivers nothing, and the requester's timeout ends its wait.
+            tracing::error!(request.sku, %err, "the response is lost");
+            return Err(HandlerOutcome::drop());
         }
         Ok(())
     }
@@ -105,7 +126,7 @@ where
 /// How long the orders service waits for a price.
 const PRICING_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// How long an order waits before it asks for its price again.
+/// How long an order waits before it requests its price again.
 const RETRY_DELAY: Duration = Duration::from_secs(30);
 
 #[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -157,33 +178,39 @@ impl OutSlot for Pricing {
     type Destination = Reads;
 }
 
+impl PublishedThrough<Pricing> for PriceRequest {}
+
 struct PriceOrder;
 
-impl<Asks> Handle<Order, Priced, Outs<(Asks,)>> for PriceOrder
+impl<Requests> Handle<Order, Priced, Outs<(Requests,)>> for PriceOrder
 where
-    Asks: OutEntry<Pricing, Wire: RequestReply>,
+    Requests: OutEntry<Pricing, Wire: Requester>,
 {
     async fn handle(
         &self,
         order: &Order,
-        outs: &Outs<(Asks,)>,
+        outs: &Outs<(Requests,)>,
         _ctx: &mut Context<'_>,
     ) -> Result<Priced, HandlerOutcome> {
-        let Ok(ask) = serde_json::to_vec(&Ask {
+        let request = PriceRequest {
             sku: order.sku.clone(),
-        }) else {
-            return Err(HandlerOutcome::drop());
         };
-        let request = OutgoingMessage::new("prices.quote", ask.as_slice());
-        let reply = match outs.get(Pricing).request(request, PRICING_TIMEOUT).await {
-            Ok(reply) => reply,
+        let price = match outs
+            .get(Pricing)
+            .message(&request)
+            .request()
+            .response()
+            .await
+        {
+            Ok(price) => price,
+            Err(RequestError::Decode(err)) => {
+                tracing::warn!(order.id, %err, "the response is not a price");
+                return Err(HandlerOutcome::drop());
+            }
             Err(err) => {
-                tracing::warn!(order.id, %err, "no price, the order asks again later");
+                tracing::warn!(order.id, %err, "no price, the order sends its request again later");
                 return Err(HandlerOutcome::retry_after(RETRY_DELAY));
             }
-        };
-        let Ok(price) = serde_json::from_slice::<Price>(reply.payload()) else {
-            return Err(HandlerOutcome::drop());
         };
         tracing::info!(order.id, price.cents, "order priced");
         Ok(Priced {
@@ -206,7 +233,7 @@ fn app() -> impl App<State = ()> {
                 )
                 .build(),
             )
-            .out(Answers, Publish)
+            .out(Responses, Publish)
             .include(
                 subscriber(
                     JetStreamSubject::new("orders.placed", "ORDERS").durable("pricer"),
@@ -215,8 +242,12 @@ fn app() -> impl App<State = ()> {
                 .reply()
                 .build(),
             )
+            // An order still not priced on its fifth delivery is set aside for a person; a stream
+            // over `dead.*` keeps it, see the retries guide.
+            .max_attempts(nonzero!(5u32))
+            .dead_letter("dead.orders")
             .out_reply(Publish)
-            .out(Pricing, Publish)
+            .out(Pricing, Request.timeout(PRICING_TIMEOUT))
         },
     )
 }
@@ -233,7 +264,7 @@ mod tests {
     use ruststream::testing::TestApp;
     use ruststream_nats::prelude::*;
 
-    use super::{Order, Priced, RETRY_DELAY, app};
+    use super::{Order, PriceRequest, Priced, RETRY_DELAY, app};
 
     #[tokio::test(start_paused = true)]
     async fn an_order_is_priced_by_the_pricing_service() -> Result<(), Box<dyn Error>> {
@@ -263,7 +294,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_item_without_a_price_is_asked_for_again_later() -> Result<(), Box<dyn Error>> {
+    async fn an_item_without_a_price_is_requested_again_later() -> Result<(), Box<dyn Error>> {
         let tb = TestApp::start(app()).await?;
 
         tb.broker::<NatsBroker>()
@@ -274,7 +305,7 @@ mod tests {
             .publish()
             .await?;
 
-        // The pricing service has no price and does not answer, so the request times out.
+        // The pricing service has no price and does not respond, so the request times out.
         tb.broker::<NatsBroker>()
             .subscriber("prices.quote")
             .assert_called_once()
@@ -286,6 +317,50 @@ mod tests {
         tb.broker::<NatsBroker>()
             .published::<Priced>("orders.priced")
             .assert_not_called();
+        tb.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_response_the_client_refuses_drops_the_request() -> Result<(), Box<dyn Error>> {
+        let tb = TestApp::start(app()).await?;
+        let mut request = HeaderMap::new();
+        request.insert("reply-to", "no such inbox");
+        tb.broker::<NatsBroker>()
+            .message(&PriceRequest {
+                sku: "book".to_owned(),
+            })
+            .with_headers(request)
+            .publish()
+            .await?;
+
+        tb.broker::<NatsBroker>()
+            .subscriber("prices.quote")
+            .assert_called_once()
+            .settled(HandlerOutcome::drop());
+        tb.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_order_that_is_never_priced_is_dead_lettered() -> Result<(), Box<dyn Error>> {
+        let tb = TestApp::start(app()).await?;
+        let order = Order {
+            id: 3,
+            sku: "kite".to_owned(),
+        };
+        tb.broker::<NatsBroker>().message(&order).publish().await?;
+        for _ in 0..4 {
+            tb.advance(RETRY_DELAY).await?;
+        }
+
+        tb.broker::<NatsBroker>()
+            .subscriber("orders.placed")
+            .assert_called(5);
+        tb.broker::<NatsBroker>()
+            .published::<Order>("dead.orders")
+            .assert_called_once()
+            .with(&order);
         tb.shutdown().await?;
         Ok(())
     }

@@ -44,8 +44,8 @@ requests the server answers. A stream that does not exist fails the start with
 `NatsError::JetStream`.
 
 [Shutdown](../components/broker/shutdown.md) marks the connection closed first, so a publisher
-that aliases it cannot slip a message in. Then it drains the client: the subscriptions stop, what
-was already published is flushed, and the connection closes. [`ClosedNatsBroker`](api:ruststream_nats::ClosedNatsBroker)
+that aliases it cannot slip a message in. It waits until the server has what was already published
+and acknowledged, then drains the client: the subscriptions stop and the connection closes. [`ClosedNatsBroker`](api:ruststream_nats::ClosedNatsBroker)
 carries the client's counters: messages sent, messages received and connects.
 
 A publisher paired before the shutdown is a handle the shutdown cannot take back. It answers

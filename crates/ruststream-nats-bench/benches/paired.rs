@@ -584,9 +584,8 @@ async fn raw_core(url: &str, names: &Names, messages: usize) -> Sample {
         .subscribe(Subject::from(names.subject.clone()))
         .await
         .expect("the server accepts the subscription");
-    // The framework flushes after `SUB` for the same reason: the subscription is written without
-    // waiting for the server, and a publisher on another connection would otherwise reach the
-    // server first and the message would be dropped.
+    // As the framework does after `SUB`: the subscription is only queued until a flush writes it.
+    // The flush does not wait for the server to register it.
     client.flush().await.expect("the subscriber flushes");
 
     let run = Run::new(messages);

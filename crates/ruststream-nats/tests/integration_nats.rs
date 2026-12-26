@@ -1726,8 +1726,13 @@ async fn a_request_the_client_cannot_queue_ends_with_its_time() {
         "got {err}"
     );
 
+    // The stop begins disconnected and reconnects, so it reports what the old link may have lost.
     let link = relay(again, server);
-    connected.shutdown().await.expect("shutdown");
+    let stopped = connected.shutdown().await;
+    assert!(
+        matches!(stopped, Err(NatsError::Shutdown(_))),
+        "got {stopped:?}"
+    );
     link.abort();
     direct.shutdown().await.expect("shutdown");
 }

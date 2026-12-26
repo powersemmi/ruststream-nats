@@ -12,14 +12,15 @@ use std::io;
 use std::time::Duration;
 
 use async_nats::jetstream::stream::Config as StreamConfig;
-use ruststream::testing::TestApp;
-use ruststream::{Broker, ConnectedBroker};
-use ruststream_nats::NatsRequester;
+use ruststream::testing::{InProcess, TestApp};
+use ruststream::{Broker, ConnectedBroker, HeaderMap};
 use ruststream_nats::context::keys::Delivered;
 use ruststream_nats::prelude::*;
+use ruststream_nats::{ConnectedNatsBroker, JetStreamOptions, NatsRequester};
 use serde::{Deserialize, Serialize};
 
 use crate::live;
+use crate::raw::{store, store_with};
 
 /// The stream the consumer reads. The live leg creates it before the app starts and deletes it
 /// afterwards; in process a subscription finds the stream it names.
@@ -198,4 +199,265 @@ async fn a_startup_hook_sends_a_request_live() -> Result<(), Box<dyn Error>> {
     };
     let tb = TestApp::start_live(asking_app(&url)).await?;
     a_startup_hook_got_its_response(tb).await
+}
+
+/// The stream of the directive scenario, and the subjects it stores.
+const DIRECTIVES: &str = "RS_BOTH_DIRECTIVES";
+const DIRECTIVES_SUBJECTS: &str = "both-directives.>";
+const INTAKE: &str = "both-intake";
+const WORK: &str = "both-directives.work";
+const DEAD: &str = "both-directives.dead";
+const COPIED: &str = "both-directives.copied";
+
+#[derive(OutSlot)]
+#[publishes(Order)]
+struct Store;
+
+/// Publishes into the stream with ids stated by the typed step, which a dead letter and a retry
+/// copy then carry on as headers.
+#[subscriber(CoreSubject::new(INTAKE))]
+async fn intake(
+    order: &Order,
+    Out(store): Out<impl Publisher<Options = JetStreamOptions>, Store>,
+) -> HandlerOutcome {
+    for (subject, id) in [(WORK, "work-1"), (COPIED, "copied-1")] {
+        let sent = store
+            .message(order)
+            .to(subject)
+            .message_id(id)
+            .publish()
+            .await;
+        if sent.is_err() {
+            return HandlerOutcome::drop();
+        }
+    }
+    HandlerOutcome::ack()
+}
+
+#[subscriber(JetStreamSubject::new(WORK, DIRECTIVES).durable("both-work"))]
+async fn never_ready_work(order: &Order) -> HandlerOutcome {
+    let _ = order.id;
+    HandlerOutcome::retry_after(DELAY)
+}
+
+#[subscriber(JetStreamSubject::new(DEAD, DIRECTIVES).durable("both-dead"))]
+async fn read_dead(order: &Order) -> HandlerOutcome {
+    let _ = order.id;
+    HandlerOutcome::ack()
+}
+
+/// A Core subscription, so every attempt is a copy this process publishes back to the subject.
+#[subscriber(CoreSubject::new(COPIED))]
+async fn never_ready_core(order: &Order) -> HandlerOutcome {
+    let _ = order.id;
+    HandlerOutcome::retry_after(DELAY)
+}
+
+/// Reads what the stream stored on the subject of the Core subscription.
+#[subscriber(JetStreamSubject::new(COPIED, DIRECTIVES).durable("both-copied"))]
+async fn read_copied(order: &Order) -> HandlerOutcome {
+    let _ = order.id;
+    HandlerOutcome::ack()
+}
+
+fn directing_app(url: &str) -> RustStream {
+    RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(NatsBroker::new(url), |b| {
+        b.include(intake)
+            .out(Store, JetStreamPublish::default())
+            .include(never_ready_work)
+            .max_attempts(nonzero!(1u32))
+            .dead_letter(DEAD)
+            .include(read_dead)
+            .include(never_ready_core)
+            .max_attempts(nonzero!(2u32))
+            .include(read_copied)
+    })
+}
+
+// The body is awaited on the test's own task; the harness's app carries no Send.
+#[allow(clippy::future_not_send)]
+async fn a_copy_of_a_message_with_an_id_is_stored(tb: TestApp<()>) -> Result<(), Box<dyn Error>> {
+    tb.broker::<NatsBroker>()
+        .message(&Order { id: 1 })
+        .to(INTAKE)
+        .publish()
+        .await?;
+    tb.advance(DELAY).await?;
+
+    let broker = tb.broker::<NatsBroker>();
+    broker
+        .subscriber(INTAKE)
+        .assert_called_once()
+        .settled(HandlerOutcome::ack());
+    broker.subscriber(DEAD).assert_called_once();
+    // The Core subscription and the stream's consumer each get the message and its copy.
+    broker.subscriber(COPIED).assert_called(4);
+
+    tb.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_copy_of_a_message_with_an_id_is_stored_in_process() -> Result<(), Box<dyn Error>> {
+    let tb = TestApp::start(directing_app("nats://localhost:4222")).await?;
+    a_copy_of_a_message_with_an_id_is_stored(tb).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_of_a_message_with_an_id_is_stored_live() -> Result<(), Box<dyn Error>> {
+    let Some(url) = live::url("NATS_TEST_URL") else {
+        return Ok(());
+    };
+    let admin = NatsBroker::new(url.as_str()).connect().await?;
+    let jetstream = admin.jetstream();
+    let _ = jetstream.delete_stream(DIRECTIVES).await;
+    jetstream
+        .create_stream(StreamConfig {
+            name: DIRECTIVES.to_owned(),
+            subjects: vec![DIRECTIVES_SUBJECTS.to_owned()],
+            ..StreamConfig::default()
+        })
+        .await?;
+
+    let outcome = async {
+        let tb = TestApp::start_live(directing_app(&url)).await?;
+        a_copy_of_a_message_with_an_id_is_stored(tb).await
+    }
+    .await;
+
+    jetstream.delete_stream(DIRECTIVES).await?;
+    admin.shutdown().await?;
+    outcome
+}
+
+/// The stream of the publish scenario, and its one subject.
+const STATED: &str = "RS_BOTH_STATED";
+const STATED_SUBJECT: &str = "both-stated.orders";
+
+/// The test body both modes run: what a `JetStream` publisher of `broker` is answered when a
+/// directive is written as a header, and when the typed settings state it.
+async fn the_typed_settings_direct_the_server(
+    broker: &ConnectedNatsBroker,
+) -> Result<(), Box<dyn Error>> {
+    // The stream the subjects belong to, as far as the in-process server is concerned.
+    let _reader = broker
+        .subscribe_with(JetStreamSubject::new(STATED_SUBJECT, STATED))
+        .await?;
+    let publisher = broker.publisher(JetStreamPublish::default());
+
+    // Headers that only look like directives: nothing deduplicates and nothing refuses.
+    for (name, value) in [
+        ("Nats-Msg-Id", "same"),
+        ("Nats-Msg-Id", "same"),
+        ("Nats-Expected-Stream", "NOPE"),
+        ("Nats-Expected-Last-Sequence", "999"),
+        ("Nats-Expected-Last-Subject-Sequence", "999"),
+        ("Nats-Expected-Last-Msg-Id", "absent"),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(name, value);
+        let ack = store_with(
+            &publisher,
+            STATED_SUBJECT,
+            b"{}",
+            headers,
+            JetStreamOptions::default(),
+        )
+        .await?;
+        assert!(!ack.duplicate, "{name} set by name deduplicated");
+    }
+
+    // A line break in an id travels as a space, so the second publish repeats the first; an
+    // empty id is no id.
+    for (id, duplicate) in [
+        ("typed\n1", false),
+        ("typed 1", true),
+        ("", false),
+        ("", false),
+    ] {
+        let stated = JetStreamOptions {
+            message_id: Some(id.into()),
+            ..JetStreamOptions::default()
+        };
+        let ack = store(&publisher, STATED_SUBJECT, b"{}", stated).await?;
+        assert_eq!(ack.duplicate, duplicate, "the id {id:?}");
+    }
+
+    for stated in [
+        JetStreamOptions {
+            expect_last_sequence: Some(999),
+            ..JetStreamOptions::default()
+        },
+        JetStreamOptions {
+            expect_last_subject_sequence: Some(999),
+            ..JetStreamOptions::default()
+        },
+        JetStreamOptions {
+            expect_last_message_id: Some("absent".into()),
+            ..JetStreamOptions::default()
+        },
+    ] {
+        store(&publisher, STATED_SUBJECT, b"{}", stated.clone())
+            .await
+            .expect_err("the expectation does not hold");
+    }
+
+    // An empty expectation is none.
+    let stated = JetStreamOptions {
+        expect_last_message_id: Some(String::new()),
+        ..JetStreamOptions::default()
+    };
+    store(&publisher, STATED_SUBJECT, b"{}", stated).await?;
+    let anywhere = broker.publisher(JetStreamPublish::default().expect_stream(""));
+    store(
+        &anywhere,
+        STATED_SUBJECT,
+        b"{}",
+        JetStreamOptions::default(),
+    )
+    .await?;
+
+    let elsewhere = broker.publisher(JetStreamPublish::default().expect_stream("NOPE"));
+    store(
+        &elsewhere,
+        STATED_SUBJECT,
+        b"{}",
+        JetStreamOptions::default(),
+    )
+    .await
+    .expect_err("another stream stores this subject");
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_typed_settings_direct_the_in_process_server() -> Result<(), Box<dyn Error>> {
+    let broker = NatsBroker::new("nats://localhost:4222")
+        .connect_in_process()
+        .await?;
+    the_typed_settings_direct_the_server(&broker).await?;
+    broker.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_typed_settings_direct_the_live_server() -> Result<(), Box<dyn Error>> {
+    let Some(url) = live::url("NATS_TEST_URL") else {
+        return Ok(());
+    };
+    let broker = NatsBroker::new(url.as_str()).connect().await?;
+    let jetstream = broker.jetstream();
+    let _ = jetstream.delete_stream(STATED).await;
+    jetstream
+        .create_stream(StreamConfig {
+            name: STATED.to_owned(),
+            subjects: vec![STATED_SUBJECT.to_owned()],
+            ..StreamConfig::default()
+        })
+        .await?;
+
+    let outcome = the_typed_settings_direct_the_server(&broker).await;
+
+    jetstream.delete_stream(STATED).await?;
+    broker.shutdown().await?;
+    outcome
 }

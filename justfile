@@ -48,7 +48,7 @@ test-brokers: brokers-up
     RUSTSTREAM_REQUIRE_LIVE=1 \
         cargo test -p ruststream-nats --test suite -- --test-threads=1 \
         integration_nats:: integration_nats_batch:: integration_nats_consumer:: \
-        integration_nats_retry:: publish_allocations::
+        integration_nats_retry:: integration_nats_shutdown:: publish_allocations::
 
 # What this crate costs over the async-nats client it wraps: one scenario run as a RustStream
 # service and as a hand-written loop, against the stand the tests use. On demand only - it takes

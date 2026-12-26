@@ -1,0 +1,205 @@
+//! What a graceful stop owes the messages sent just before it, over a link the test controls.
+//!
+//! The client queues a publish, an acknowledgement and a drain for its connection task, so only
+//! the server can say that a stopping service's last messages arrived. Skipped unless
+//! `NATS_TEST_URL` is set.
+
+use std::time::Duration;
+
+use async_nats::ConnectOptions;
+use futures::{FutureExt, StreamExt};
+use ruststream::runtime::PublishExt;
+use ruststream::{Broker, ConnectedBroker};
+use ruststream_nats::{ConnectedNatsBroker, NatsBroker, NatsError, NatsPublish};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+
+use crate::live;
+use crate::raw::raw;
+
+const WAIT: Duration = Duration::from_secs(10);
+/// The client's request timeout in the tests of a stop that ends by its bound.
+const BOUND: Duration = Duration::from_millis(500);
+/// Far under the client's default request timeout of ten seconds.
+const PROMPT: Duration = Duration::from_secs(5);
+
+/// A relay to the server that can hold back what the client writes.
+struct Tap {
+    held: watch::Sender<bool>,
+    relay: JoinHandle<()>,
+}
+
+impl Tap {
+    /// Connects a broker to the server at `url` through a new tap.
+    async fn connect(url: &str, options: ConnectOptions) -> (ConnectedNatsBroker, Self) {
+        let server = url.trim_start_matches("nats://").to_owned();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = format!("nats://{}", listener.local_addr().expect("an address"));
+        let (held, mut holding) = watch::channel(false);
+        // One connection: a client that comes back after the tap is cut finds nobody.
+        let relay = tokio::spawn(async move {
+            let (client, _) = listener.accept().await.expect("accept");
+            drop(listener);
+            let server = TcpStream::connect(server).await.expect("reach the server");
+            let (mut from_client, mut to_client) = client.into_split();
+            let (mut from_server, mut to_server) = server.into_split();
+            let upstream = async move {
+                let mut buffer = [0; 4096];
+                loop {
+                    let read = from_client.read(&mut buffer).await.unwrap_or(0);
+                    if read == 0 || holding.wait_for(|held| !held).await.is_err() {
+                        break;
+                    }
+                    if to_server.write_all(&buffer[..read]).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                () = upstream => {}
+                _ = tokio::io::copy(&mut from_server, &mut to_client) => {}
+            }
+        });
+        let connected = NatsBroker::new(address)
+            .with_options(options)
+            .connect()
+            .await
+            .expect("connect through the tap");
+        (connected, Self { held, relay })
+    }
+
+    fn hold(&self) {
+        self.held.send_replace(true);
+    }
+
+    fn release(&self) {
+        self.held.send_replace(false);
+    }
+
+    /// Closes the connection, as a server that was killed does.
+    async fn cut(self) {
+        self.relay.abort();
+        let _ = self.relay.await;
+    }
+}
+
+async fn publish_last(connected: &ConnectedNatsBroker, subject: &str) {
+    connected
+        .publisher(NatsPublish)
+        .message(&raw(b"last"))
+        .to(subject)
+        .publish()
+        .await
+        .expect("queued");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_waits_for_the_server_to_have_what_was_sent() {
+    let Some(url) = live::url("NATS_TEST_URL") else {
+        return;
+    };
+    let observer = async_nats::connect(url.as_str()).await.expect("connect");
+    let subject = observer.new_inbox();
+    let mut heard = observer
+        .subscribe(subject.clone())
+        .await
+        .expect("subscribe");
+    observer.flush().await.expect("flush");
+    let (connected, tap) = Tap::connect(&url, ConnectOptions::new()).await;
+
+    tap.hold();
+    publish_last(&connected, &subject).await;
+    let mut stop = std::pin::pin!(connected.shutdown());
+    assert!(
+        timeout(BOUND, &mut stop).await.is_err(),
+        "the stop returned while the message was still on the way to the server"
+    );
+    tap.release();
+
+    timeout(WAIT, stop)
+        .await
+        .expect("the stop ends once the server answers")
+        .expect("a clean stop");
+    let message = timeout(WAIT, heard.next()).await.expect("delivered");
+    assert_eq!(message.expect("open").payload, "last");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_after_the_server_is_gone_ends_with_an_error() {
+    let Some(url) = live::url("NATS_TEST_URL") else {
+        return;
+    };
+    let options = ConnectOptions::new().request_timeout(Some(BOUND));
+    let (connected, tap) = Tap::connect(&url, options).await;
+
+    tap.cut().await;
+    publish_last(&connected, "shutdown.gone").await;
+    let outcome = timeout(WAIT, connected.shutdown())
+        .await
+        .expect("a server that is gone does not hold the stop");
+
+    assert!(
+        matches!(outcome, Err(NatsError::Shutdown(_))),
+        "what was sent last never left the process: {outcome:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_over_a_silent_link_ends_within_its_bound() {
+    let Some(url) = live::url("NATS_TEST_URL") else {
+        return;
+    };
+    let options = ConnectOptions::new().request_timeout(Some(BOUND));
+    let (connected, tap) = Tap::connect(&url, options).await;
+
+    tap.hold();
+    publish_last(&connected, "shutdown.silent").await;
+    let mut stop = std::pin::pin!(connected.shutdown());
+    assert!(stop.as_mut().now_or_never().is_none(), "the stop waits");
+
+    // The bytes are written and nothing answers: the stop reports it in the log and ends.
+    timeout(WAIT, stop)
+        .await
+        .expect("the bound ends the stop")
+        .expect("written to the connection");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_under_a_publish_allow_list_does_not_wait_out_the_request_timeout() {
+    let Some(url) = live::url("NATS_TEST_URL") else {
+        return;
+    };
+    let observer = async_nats::connect(url.as_str()).await.expect("connect");
+    // Under the one prefix the stand lets its `limited` user publish to, and not the subject the
+    // stop asks the server for its confirmation on.
+    let subject = format!("shutdown.{}", observer.new_inbox());
+    let mut heard = observer
+        .subscribe(subject.clone())
+        .await
+        .expect("subscribe");
+    observer.flush().await.expect("flush");
+    let options = ConnectOptions::with_user_and_password("limited".into(), "limited".into());
+    let connected = NatsBroker::new(url)
+        .with_options(options)
+        .connect()
+        .await
+        .expect("connect as the limited user");
+
+    publish_last(&connected, &subject).await;
+    let began = std::time::Instant::now();
+    timeout(WAIT + WAIT, connected.shutdown())
+        .await
+        .expect("the stop ends")
+        .expect("a clean stop");
+    let took = began.elapsed();
+    assert!(
+        took < PROMPT,
+        "an unanswered confirmation held the stop: {took:?}"
+    );
+
+    let message = timeout(WAIT, heard.next()).await.expect("delivered");
+    assert_eq!(message.expect("open").payload, "last");
+}

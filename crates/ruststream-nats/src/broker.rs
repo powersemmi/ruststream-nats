@@ -22,8 +22,7 @@ use std::time::Duration;
 
 use async_nats::jetstream;
 use async_nats::jetstream::consumer::{PullConsumer, pull::Config as ConsumerConfig};
-use async_nats::{Client, ConnectOptions};
-#[cfg(feature = "testing")]
+use async_nats::{Client, ConnectOptions, RequestErrorKind};
 use bytes::Bytes;
 #[cfg(feature = "testing")]
 use ruststream::testing::{Coordinator, InProcess, TestableBroker};
@@ -33,6 +32,7 @@ use ruststream::{
 #[cfg(feature = "testing")]
 use ruststream::{OutgoingMessage, RawMessage};
 use tokio::runtime::Handle;
+use tokio::time::{Instant, timeout_at};
 
 #[cfg(feature = "testing")]
 use crate::in_process::{self, Bus, Origin, PublishMode, RouteBook};
@@ -644,21 +644,71 @@ impl ConnectedBroker for ConnectedNatsBroker {
                 });
             }
         };
-        // Marked closed before draining: a publisher aliasing the connection must not slip a
-        // message into a connection that is already going away.
+        // Marked closed first: a publisher aliasing the connection must not slip a message into a
+        // connection that is already going away.
         connection.closed.store(true, Ordering::Release);
         let client = connection.client();
+        // The client's own patience with a server that does not answer.
+        let deadline = Instant::now() + client.timeout().unwrap_or(STOP_BOUND);
+
+        // A publish and an acknowledgement are only queued for the client's connection task, so
+        // a process that ends now takes them with it. A flush returns once they are written, and
+        // never while the client is disconnected.
+        let written = match timeout_at(deadline, client.flush()).await {
+            Ok(flushed) => flushed.map_err(|err| NatsError::Shutdown(Box::new(err))),
+            Err(elapsed) => Err(NatsError::Shutdown(Box::new(elapsed))),
+        };
         let stats = client.statistics();
-        client
-            .drain()
-            .await
+        let messages_sent = stats.out_messages.load(Ordering::Relaxed);
+        let messages_received = stats.in_messages.load(Ordering::Relaxed);
+        if written.is_ok() {
+            confirm_received(client, deadline).await;
+        }
+        // Queued after the round trip, since the drain ends the connection task without waiting
+        // for the server.
+        let drained = timeout_at(deadline, client.drain()).await;
+        written?;
+        drained
+            .map_err(|elapsed| NatsError::Shutdown(Box::new(elapsed)))?
             .map_err(|err| NatsError::Shutdown(Box::new(err)))?;
         Ok(ClosedNatsBroker {
-            messages_sent: stats.out_messages.load(Ordering::Relaxed),
-            messages_received: stats.in_messages.load(Ordering::Relaxed),
+            messages_sent,
+            messages_received,
             connects: stats.connects.load(Ordering::Relaxed),
         })
     }
+}
+
+/// How long a stop waits for a client that was given no request timeout.
+const STOP_BOUND: Duration = Duration::from_secs(10);
+
+/// How long a healthy server is given to answer a confirmation.
+const CONFIRM_BOUND: Duration = Duration::from_secs(1);
+
+/// The subject a confirmation is asked on. Every server answers it, with the account's `JetStream`
+/// summary or with "no responders" where there is no `JetStream`, and no service is bothered by it.
+/// An account that may not publish it gets no answer: the server logs a permissions violation at
+/// every stop, and the confirmation takes its whole bound.
+const CONFIRM_SUBJECT: &str = "$JS.API.INFO";
+
+/// Waits for the server to have what was written before this call. A server reads one connection
+/// in order, so an answer to a later request is that proof. Waits at most [`CONFIRM_BOUND`], and
+/// never past `deadline`.
+async fn confirm_received(client: &Client, deadline: Instant) {
+    let deadline = deadline.min(Instant::now() + CONFIRM_BOUND);
+    let reason = match timeout_at(deadline, client.request(CONFIRM_SUBJECT, Bytes::new())).await {
+        Ok(Ok(_)) => return,
+        Ok(Err(err)) if err.kind() == RequestErrorKind::NoResponders => return,
+        Ok(Err(err)) => err.to_string(),
+        Err(elapsed) => elapsed.to_string(),
+    };
+    // Not an error: the messages are written, and an account that may not publish the subject gets
+    // no answer from a healthy server either.
+    tracing::warn!(
+        subject = CONFIRM_SUBJECT,
+        %reason,
+        "the server did not confirm the last messages sent before the stop"
+    );
 }
 
 // By-subject subscription capability: the runtime's default `Name` source resolves through this

@@ -13,9 +13,18 @@ Shutdown waits for the handlers in flight and drains the connection; a publisher
 
 The runtime stops reading first and waits for the handlers that are still running.
 The app's `shutdown_timeout` bounds that wait; with none set it waits for every handler.
-Then the broker drains the connection: the client ends its subscriptions, sends what it still buffers and closes.
-So a reply or a publish a handler made before the shutdown reaches the server before the service exits.
-A drain that fails ends the shutdown with [`NatsError::Shutdown`](api:ruststream_nats::NatsError::Shutdown).
+Then the broker ends the connection.
+The client only queues a publish or an acknowledgement, so the broker first waits until the queue is written and the server answers a request sent after it.
+So a reply, a publish or an acknowledgement made before the shutdown reaches the server before the service exits.
+
+The client's `request_timeout` bounds the write, ten seconds by default.
+When the messages cannot be written in that time, as with a server that is gone, the shutdown ends with [`NatsError::Shutdown`](api:ruststream_nats::NatsError::Shutdown).
+The server then has one second to answer, within the same bound.
+When it does not, the shutdown succeeds and logs a warning.
+
+The request goes to `$JS.API.INFO`, which a server answers with or without JetStream.
+An account with a publish allow list includes this subject, and its subscribe list includes the client's inbox.
+Without them each stop takes that second and logs the warning, and the server logs a permissions violation.
 
 The broker marks the connection closed before it drains.
 A publisher taken earlier keeps pointing at the connection, and a publish through it returns `NatsError::Closed` with the subject it was asked to reach.

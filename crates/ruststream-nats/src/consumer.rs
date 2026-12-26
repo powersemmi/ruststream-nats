@@ -13,6 +13,7 @@ use async_nats::jetstream::{Context, ErrorCode};
 use serde_json::{Value, json};
 
 use crate::error::NatsError;
+use crate::subject::DEFAULT_PULL_EXPIRES;
 
 /// The ack wait of a consumer this crate creates for a descriptor that names none.
 pub(crate) const DEFAULT_ACK_WAIT: Duration = Duration::from_secs(30);
@@ -119,6 +120,30 @@ pub(crate) async fn open(
         .get_consumer(name)
         .await
         .map_err(NatsError::JetStream)
+}
+
+/// How long one pull of a batch from `consumer` waits. The server refuses a pull above the
+/// consumer's `max_expires`, so the default gives way to it and a `named` value above it is an
+/// error.
+pub(crate) fn pull_expires(
+    consumer: &PullConsumer,
+    named: Option<Duration>,
+) -> Result<Duration, NatsError> {
+    let info = consumer.cached_info();
+    let limit = info.config.max_expires;
+    match named {
+        _ if limit.is_zero() => Ok(named.unwrap_or(DEFAULT_PULL_EXPIRES)),
+        None => Ok(DEFAULT_PULL_EXPIRES.min(limit)),
+        Some(named) if named <= limit => Ok(named),
+        Some(named) => Err(refused(ConsumerError::with_source(
+            ConsumerErrorKind::Other,
+            format!(
+                "consumer `{}` of stream `{}` allows a pull to wait {limit:?} (max_expires), and \
+                 the subscription names pull_expires {named:?}",
+                info.name, info.stream_name
+            ),
+        ))),
+    }
 }
 
 /// The configuration of the consumer `name` as the server words it, `None` when there is none.

@@ -12,6 +12,7 @@ use async_nats::jetstream::consumer::DeliverPolicy;
 use async_nats::jetstream::context::{
     PublishError as StreamError, PublishErrorKind as StreamErrorKind,
 };
+use async_nats::jetstream::stream::{ConsumerError, ConsumerErrorKind};
 use async_nats::{
     PublishError as ClientError, PublishErrorKind as ClientErrorKind, RequestError,
     RequestErrorKind,
@@ -25,6 +26,7 @@ use tokio::time::Instant;
 
 use super::delivery::{BusDelivery, ConsumerState, DeliverySender, Feed, Release};
 use super::subject::{SubjectPattern, check_publish};
+use crate::consumer::{DEFAULT_ACK_WAIT, NamedSettings, warn_filter_moved};
 use crate::convert::headers_to_nats;
 use crate::error::NatsError;
 use crate::jetstream::{
@@ -291,10 +293,17 @@ struct State {
     turns: HashMap<Group, u64>,
     /// In the order the bus learned of them.
     streams: Vec<Stream>,
-    durables: HashMap<(String, String), Arc<ConsumerState>>,
+    durables: HashMap<(String, String), Durable>,
     /// What a durable consumer holds while no subscription reads it: the deliveries its last
     /// subscription left unread or unsettled. The next subscription on the durable receives them.
     parked: HashMap<Group, Vec<Parked>>,
+}
+
+/// A durable consumer and the settings a later subscription of it may run into.
+struct Durable {
+    state: Arc<ConsumerState>,
+    filter_subject: String,
+    deliver_policy: DeliverPolicy,
 }
 
 /// A delivery a durable consumer holds with no subscription to hand it to. It carries no count:
@@ -368,9 +377,8 @@ impl State {
 /// What a `JetStream` subscription asks the bus for.
 pub(crate) struct ConsumerSpec<'a> {
     pub(crate) stream: &'a str,
-    pub(crate) durable: Option<&'a str>,
     pub(crate) filter: SubjectPattern,
-    pub(crate) deliver_policy: DeliverPolicy,
+    pub(crate) named: NamedSettings<'a>,
 }
 
 /// The in-process server one connected broker speaks to. Every publisher paired off that broker
@@ -506,42 +514,76 @@ impl Bus {
     pub(crate) fn subscribe_jetstream(
         self: &Arc<Self>,
         spec: ConsumerSpec<'_>,
-    ) -> (Feed, DeliverySender, Arc<ConsumerState>) {
+    ) -> Result<(Feed, DeliverySender, Arc<ConsumerState>), NatsError> {
+        let named = spec.named;
+        let ack_wait = named.ack_wait.unwrap_or(DEFAULT_ACK_WAIT);
+        let deliver_policy = named.deliver_policy.unwrap_or(DeliverPolicy::All);
         let mut state = self.state();
-        let stream = state.stream_mut(spec.stream);
-        if !stream.filters.contains(&spec.filter) {
-            stream.filters.push(spec.filter.clone());
-        }
-        let (consumer, existed) = if let Some(name) = spec.durable {
+        let (consumer, existed) = if let Some(name) = named.durable {
             let key = (spec.stream.to_owned(), name.to_owned());
-            if let Some(consumer) = state.durables.get(&key) {
-                (Arc::clone(consumer), true)
+            if let Some(durable) = state.durables.get_mut(&key) {
+                // What the subscription names is set, the rest stays as the consumer has it.
+                if named
+                    .deliver_policy
+                    .is_some_and(|policy| policy != durable.deliver_policy)
+                {
+                    return Err(NatsError::JetStream(Box::new(ConsumerError::with_source(
+                        ConsumerErrorKind::Other,
+                        "deliver policy can not be updated",
+                    ))));
+                }
+                if durable.filter_subject != named.filter_subject {
+                    warn_filter_moved(
+                        spec.stream,
+                        name,
+                        std::slice::from_ref(&durable.filter_subject),
+                        named.filter_subject,
+                    );
+                    named.filter_subject.clone_into(&mut durable.filter_subject);
+                }
+                if let Some(ack_wait) = named.ack_wait {
+                    durable.state.set_ack_wait(ack_wait);
+                }
+                (Arc::clone(&durable.state), true)
             } else {
-                let consumer = ConsumerState::new(spec.stream, name, true);
-                state.durables.insert(key, Arc::clone(&consumer));
+                let consumer = ConsumerState::new(spec.stream, name, true, ack_wait);
+                state.durables.insert(
+                    key,
+                    Durable {
+                        state: Arc::clone(&consumer),
+                        filter_subject: named.filter_subject.to_owned(),
+                        deliver_policy,
+                    },
+                );
                 (consumer, false)
             }
         } else {
             let name = format!("{}_ephemeral_{}", spec.stream, self.next_id());
-            (ConsumerState::new(spec.stream, &name, false), false)
+            (
+                ConsumerState::new(spec.stream, &name, false, ack_wait),
+                false,
+            )
         };
+        let stream = state.stream_mut(spec.stream);
+        if !stream.filters.contains(&spec.filter) {
+            stream.filters.push(spec.filter.clone());
+        }
         let backlog: Vec<(async_nats::Message, u64)> = if existed {
             Vec::new()
         } else {
             state
                 .stream_mut(spec.stream)
-                .backlog(&spec.filter, spec.deliver_policy)
+                .backlog(&spec.filter, deliver_policy)
                 .into_iter()
                 .map(|stored| (stored.message.clone(), stored.sequence))
                 .collect()
         };
-        let group = spec.durable.map(|name| Group::Durable {
+        let group = named.durable.map(|name| Group::Durable {
             stream: spec.stream.to_owned(),
             name: name.to_owned(),
         });
-        // The client creates or updates the consumer: a durable has one filter, the one it was
-        // last opened with, and every subscription on it reads through that filter, what the
-        // durable already holds included.
+        // A durable has one filter, the one it was last opened with, and every subscription on it
+        // reads through that filter, what the durable already holds included.
         if let Some(group) = group.as_ref().filter(|_| existed) {
             for member in state.subscriptions.values_mut() {
                 if member.group.as_ref() == Some(group) {
@@ -574,7 +616,7 @@ impl Bus {
                 release: Release::counted(self.coordinator()),
             });
         }
-        (feed, sender, consumer)
+        Ok((feed, sender, consumer))
     }
 
     /// Removes a subscription, returning the group it belonged to; an id already gone is ignored.

@@ -37,6 +37,7 @@ ruststream = { workspace = true, features = ["conformance", "testing", "macros",
 ruststream-example-suite = { git = "https://github.com/powersemmi/ruststream", branch = "main" }
 serde.workspace = true
 serde_json.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
 
 [dependencies]
@@ -45,6 +46,7 @@ async-nats.workspace = true
 bytes.workspace = true
 futures.workspace = true
 serde = { workspace = true, optional = true }
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

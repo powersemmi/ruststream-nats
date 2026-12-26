@@ -9,7 +9,7 @@ import TabItem from '@theme/TabItem';
 
 # max_ack_pending
 
-[`max_ack_pending`](api:ruststream_nats::JetStreamSubject::max_ack_pending) caps how many unacknowledged deliveries the server lets a consumer hold at once; the default is 1024.
+[`max_ack_pending`](api:ruststream_nats::JetStreamSubject::max_ack_pending) caps how many unacknowledged deliveries the server lets a consumer hold at once; a consumer the service creates gets 1024.
 
 A delivery is pending from the moment the server hands it out until it is settled.
 Once the consumer holds that many, the server stops delivering until a settlement frees a place.

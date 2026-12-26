@@ -172,6 +172,31 @@ fn a_consumer_describes_itself_under_an_extension() {
 }
 // --8<-- [end:consumer]
 
+/// A setting the descriptor leaves unnamed is the server's, so the document claims no value for it.
+#[test]
+fn a_consumer_reports_only_the_settings_the_service_names() {
+    let app = RustStream::new(AppInfo::new("orders", "0.1.0"))
+        .with_broker(NatsBroker::new("nats://nats.example.com:4222"), |b| {
+            b.include(audit)
+        });
+    let json = build_spec(&app)
+        .to_json()
+        .expect("the document must serialize");
+    let document: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+    let channel = &document["channels"]["orders.audited"]["bindings"]["x-ruststream-jetstream"];
+
+    assert_eq!(channel["durable"], "audit");
+    for unnamed in ["ackWaitSeconds", "maxAckPending", "deliverPolicy"] {
+        assert!(channel.get(unnamed).is_none(), "{unnamed}: {channel}");
+    }
+}
+
+#[subscriber(JetStreamSubject::new("orders.audited", "ORDERS").durable("audit"))]
+async fn audit(order: &Order) -> HandlerOutcome {
+    let _ = order.id;
+    HandlerOutcome::ack()
+}
+
 /// A subscription outside a queue group leaves no empty object behind.
 #[test]
 fn a_subscription_with_nothing_to_say_changes_no_document() {

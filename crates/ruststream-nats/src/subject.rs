@@ -30,12 +30,9 @@ use ruststream::{
 use serde::Serialize;
 
 use self::sealed::Sealed;
+use crate::consumer::NamedSettings;
 use crate::{ConnectedNatsBroker, error::NatsError, subscriber::NatsSubscriber};
 
-/// Ack window a `JetStream` consumer gets when the descriptor names none.
-const DEFAULT_ACK_WAIT: Duration = Duration::from_secs(30);
-/// In-flight unacked deliveries a `JetStream` consumer allows when the descriptor names no cap.
-const DEFAULT_MAX_ACK_PENDING: i64 = 1024;
 /// Fetch window a `JetStream` pull consumer uses when the descriptor names none.
 const DEFAULT_PULL_EXPIRES: Duration = Duration::from_secs(5);
 
@@ -143,11 +140,7 @@ pub enum SubscriptionPlan<'a> {
     },
     JetStream {
         stream: &'a str,
-        durable: Option<&'a str>,
-        filter_subject: &'a str,
-        ack_wait: Duration,
-        max_ack_pending: i64,
-        deliver_policy: DeliverPolicy,
+        consumer: NamedSettings<'a>,
         pull_expires: Duration,
     },
 }
@@ -489,9 +482,13 @@ impl NatsSubscription for CoreSubject {
 
 /// A subject read through a `JetStream` pull consumer on one stream.
 ///
-/// The consumer is created when the subscription opens. Name it with [`durable`](Self::durable)
-/// and the server keeps its position across restarts; leave the name out and the consumer is
-/// ephemeral, discarded when the subscriber drops.
+/// Name the consumer with [`durable`](Self::durable) and the server keeps its position across
+/// restarts; leave the name out and the consumer is ephemeral, discarded when the subscriber drops.
+///
+/// Opening the subscription creates the consumer when the server has none, with the defaults of the
+/// methods below. On a durable consumer that exists, what the descriptor names (the subject or
+/// [`filter_subject`](Self::filter_subject) included) is set, and the rest stays as it is on the
+/// server.
 ///
 /// # Examples
 ///
@@ -579,19 +576,20 @@ impl JetStreamSubject {
     }
 
     /// Per-message acknowledgement timeout. After this window an unacked delivery is redelivered.
-    /// Defaults to 30 seconds.
+    /// A new consumer gets 30 seconds when this is not named.
     pub const fn ack_wait(mut self, ack_wait: NonZeroDuration) -> Self {
         self.ack_wait = Some(ack_wait);
         self
     }
 
-    /// Soft cap on in-flight unacked deliveries. Defaults to 1024.
+    /// Soft cap on in-flight unacked deliveries. A new consumer gets 1024 when this is not named.
     pub const fn max_ack_pending(mut self, max: i64) -> Self {
         self.max_ack_pending = Some(max);
         self
     }
 
-    /// Where a newly created consumer starts reading. Defaults to `DeliverPolicy::All`.
+    /// Where a newly created consumer starts reading. Defaults to `DeliverPolicy::All`. The server
+    /// refuses to change it on a consumer that exists, which fails the subscription.
     pub const fn deliver_policy(mut self, policy: DeliverPolicy) -> Self {
         self.deliver_policy = Some(policy);
         self
@@ -626,12 +624,9 @@ impl JetStreamSubject {
             stream: &self.stream,
             durable: self.durable.as_deref(),
             filter_subject: self.consumer_filter(),
-            ack_wait_seconds: self
-                .ack_wait
-                .map_or(DEFAULT_ACK_WAIT, NonZeroDuration::get)
-                .as_secs_f64(),
-            max_ack_pending: self.max_ack_pending.unwrap_or(DEFAULT_MAX_ACK_PENDING),
-            deliver_policy: deliver_policy_name(self.deliver_policy.unwrap_or(DeliverPolicy::All)),
+            ack_wait_seconds: self.ack_wait.map(|wait| wait.get().as_secs_f64()),
+            max_ack_pending: self.max_ack_pending,
+            deliver_policy: self.deliver_policy.map(deliver_policy_name),
         };
         Binding::extension(JETSTREAM_EXTENSION, &body)
             .map(|binding| Bindings::new().with(binding))
@@ -688,20 +683,25 @@ struct JetStreamChannel<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     durable: Option<&'a str>,
     filter_subject: &'a str,
-    ack_wait_seconds: f64,
-    max_ack_pending: i64,
-    deliver_policy: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ack_wait_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_ack_pending: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deliver_policy: Option<&'static str>,
 }
 
 impl Sealed for JetStreamSubject {
     fn plan(&self) -> SubscriptionPlan<'_> {
         SubscriptionPlan::JetStream {
             stream: &self.stream,
-            durable: self.durable.as_deref(),
-            filter_subject: self.filter_subject.as_deref().unwrap_or(&self.subject),
-            ack_wait: self.ack_wait.map_or(DEFAULT_ACK_WAIT, NonZeroDuration::get),
-            max_ack_pending: self.max_ack_pending.unwrap_or(DEFAULT_MAX_ACK_PENDING),
-            deliver_policy: self.deliver_policy.unwrap_or(DeliverPolicy::All),
+            consumer: NamedSettings {
+                durable: self.durable.as_deref(),
+                filter_subject: self.consumer_filter(),
+                ack_wait: self.ack_wait.map(NonZeroDuration::get),
+                max_ack_pending: self.max_ack_pending,
+                deliver_policy: self.deliver_policy,
+            },
             pull_expires: self
                 .pull_expires
                 .map_or(DEFAULT_PULL_EXPIRES, NonZeroDuration::get),
@@ -907,26 +907,23 @@ mod tests {
     }
 
     #[test]
-    fn jetstream_defaults_are_resolved_in_the_plan() {
-        let consumer = JetStreamSubject::new("orders.*", "ORDERS");
+    fn a_setting_nobody_named_stays_unnamed_in_the_plan() {
+        let descriptor = JetStreamSubject::new("orders.*", "ORDERS");
         let SubscriptionPlan::JetStream {
             stream,
-            durable,
-            filter_subject,
-            ack_wait,
-            max_ack_pending,
+            consumer,
             pull_expires,
-            ..
-        } = consumer.plan()
+        } = descriptor.plan()
         else {
             panic!("a jetstream descriptor must plan a jetstream subscription");
         };
         assert_eq!(stream, "ORDERS");
-        assert_eq!(durable, None);
+        assert_eq!(consumer.durable, None);
         // The filter defaults to the subject, which only the descriptor knows.
-        assert_eq!(filter_subject, "orders.*");
-        assert_eq!(ack_wait, DEFAULT_ACK_WAIT);
-        assert_eq!(max_ack_pending, DEFAULT_MAX_ACK_PENDING);
+        assert_eq!(consumer.filter_subject, "orders.*");
+        assert_eq!(consumer.ack_wait, None);
+        assert_eq!(consumer.max_ack_pending, None);
+        assert_eq!(consumer.deliver_policy, None);
         assert_eq!(pull_expires, DEFAULT_PULL_EXPIRES);
     }
 
@@ -985,20 +982,18 @@ mod tests {
             .deliver_policy(DeliverPolicy::New)
             .pull_expires(NonZeroDuration::from_millis(nonzero!(250)));
         let SubscriptionPlan::JetStream {
-            durable,
-            filter_subject,
-            ack_wait,
-            max_ack_pending,
+            consumer: named,
             pull_expires,
             ..
         } = consumer.plan()
         else {
             panic!("a jetstream descriptor must plan a jetstream subscription");
         };
-        assert_eq!(durable, Some("worker"));
-        assert_eq!(filter_subject, "orders.created");
-        assert_eq!(ack_wait, Duration::from_secs(5));
-        assert_eq!(max_ack_pending, 64);
+        assert_eq!(named.durable, Some("worker"));
+        assert_eq!(named.filter_subject, "orders.created");
+        assert_eq!(named.ack_wait, Some(Duration::from_secs(5)));
+        assert_eq!(named.max_ack_pending, Some(64));
+        assert_eq!(named.deliver_policy, Some(DeliverPolicy::New));
         assert_eq!(pull_expires, Duration::from_millis(250));
     }
 

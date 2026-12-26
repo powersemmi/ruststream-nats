@@ -1,0 +1,259 @@
+//! How a `JetStream` subscription opens its consumer: one that is missing is created, and one that
+//! exists keeps every setting the service does not name.
+
+use std::time::Duration;
+
+use async_nats::jetstream::consumer::{AckPolicy, Config, DeliverPolicy, PullConsumer, pull};
+use async_nats::jetstream::response::Response;
+use async_nats::jetstream::stream::{
+    ConsumerCreateStrictError, ConsumerCreateStrictErrorKind, ConsumerError, ConsumerErrorKind,
+    Stream,
+};
+use async_nats::jetstream::{Context, ErrorCode};
+use serde_json::{Value, json};
+
+use crate::error::NatsError;
+
+/// The ack wait of a consumer this crate creates for a descriptor that names none.
+pub(crate) const DEFAULT_ACK_WAIT: Duration = Duration::from_secs(30);
+/// The in-flight cap of a consumer this crate creates for a descriptor that names none.
+const DEFAULT_MAX_ACK_PENDING: i64 = 1024;
+
+/// What a descriptor says about its consumer. A `None` setting is one the service did not name.
+#[derive(Clone, Copy, Debug)]
+pub struct NamedSettings<'a> {
+    pub durable: Option<&'a str>,
+    pub filter_subject: &'a str,
+    pub ack_wait: Option<Duration>,
+    pub max_ack_pending: Option<i64>,
+    pub deliver_policy: Option<DeliverPolicy>,
+}
+
+impl NamedSettings<'_> {
+    /// The consumer to create when the server has none.
+    fn new_consumer(self) -> pull::Config {
+        pull::Config {
+            durable_name: self.durable.map(str::to_owned),
+            filter_subject: self.filter_subject.to_owned(),
+            ack_wait: self.ack_wait.unwrap_or(DEFAULT_ACK_WAIT),
+            max_ack_pending: self.max_ack_pending.unwrap_or(DEFAULT_MAX_ACK_PENDING),
+            deliver_policy: self.deliver_policy.unwrap_or(DeliverPolicy::All),
+            ..Default::default()
+        }
+    }
+}
+
+/// Whether the server accepts `name` for a stream or a durable consumer.
+pub(crate) fn is_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '.' | '*' | '>' | '/' | '\\'))
+}
+
+/// Reports that a start moves an existing consumer to another filter.
+pub(crate) fn warn_filter_moved(
+    stream: &str,
+    consumer: &str,
+    server_filter: &[String],
+    service_filter: &str,
+) {
+    tracing::warn!(
+        stream,
+        consumer,
+        server_filter = server_filter.join(", "),
+        service_filter,
+        "the consumer's filter differs from the subscription's subject and is changed to it"
+    );
+}
+
+/// Opens the pull consumer `named` describes on `stream`.
+pub(crate) async fn open(
+    context: &Context,
+    stream: &Stream,
+    stream_name: &str,
+    named: NamedSettings<'_>,
+) -> Result<PullConsumer, NatsError> {
+    // A name the server refuses is left to the create request to refuse: a lookup of it is a
+    // request nothing answers.
+    let Some(name) = named.durable.filter(|name| is_name(name)) else {
+        return stream
+            .create_consumer(named.new_consumer())
+            .await
+            .map_err(refused);
+    };
+    // The strict create goes first: it makes a missing consumer and accepts a matching one, so
+    // only a consumer that differs takes the right to read it. A server before 2.10 does not know
+    // the create from an update and would overwrite, so there the consumer is read first.
+    let mut found = if context.client().is_server_compatible(2, 10, 0) {
+        None
+    } else {
+        lookup(context, stream_name, name).await?
+    };
+    if found.is_none() {
+        match stream.create_consumer_strict(named.new_consumer()).await {
+            Ok(consumer) => return Ok(consumer),
+            // The server answered, so the consumer may exist. It is not only "exists already":
+            // the server holds the new consumer to the stream's limits before it compares.
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ConsumerCreateStrictErrorKind::AlreadyExists
+                        | ConsumerCreateStrictErrorKind::JetStream(_)
+                ) =>
+            {
+                let exists = err.kind() == ConsumerCreateStrictErrorKind::AlreadyExists;
+                found = match lookup(context, stream_name, name).await {
+                    Ok(Some(config)) => Some(config),
+                    Err(unread) if exists => return Err(unread),
+                    _ => return Err(refused_strict(&err)),
+                };
+            }
+            Err(err) => return Err(refused_strict(&err)),
+        }
+    }
+    if let Some(existing) = found {
+        keep(context, stream_name, name, existing, named).await?;
+    }
+    stream
+        .get_consumer(name)
+        .await
+        .map_err(NatsError::JetStream)
+}
+
+/// The configuration of the consumer `name` as the server words it, `None` when there is none.
+///
+/// It stays untyped so that writing it back loses nothing the client has no field for.
+async fn lookup(context: &Context, stream: &str, name: &str) -> Result<Option<Value>, NatsError> {
+    let response: Response<Value> = context
+        .request(format!("CONSUMER.INFO.{stream}.{name}"), &json!({}))
+        .await
+        .map_err(|err| {
+            refused(ConsumerError::with_source(
+                ConsumerErrorKind::Request,
+                format!(
+                    "reading consumer `{name}` of stream `{stream}`, which takes the right to \
+                     publish to `$JS.API.CONSUMER.INFO.{stream}.{name}`: {err}"
+                ),
+            ))
+        })?;
+    match response {
+        Response::Ok(mut info) => Ok(Some(info["config"].take())),
+        Response::Err { error } if error.error_code() == ErrorCode::CONSUMER_NOT_FOUND => Ok(None),
+        Response::Err { error } => Err(refused(ConsumerError::new(ConsumerErrorKind::JetStream(
+            error,
+        )))),
+    }
+}
+
+/// Puts the settings the descriptor names into an existing consumer, and writes it only when that
+/// changes something.
+async fn keep(
+    context: &Context,
+    stream: &str,
+    name: &str,
+    mut config: Value,
+    named: NamedSettings<'_>,
+) -> Result<(), NatsError> {
+    let current: Config = serde_json::from_value(config.clone()).map_err(unreadable)?;
+    // Every delivery is acknowledged on its own: another kind of consumer would lose requeued
+    // messages in silence.
+    if current.deliver_subject.is_some() || current.ack_policy != AckPolicy::Explicit {
+        return Err(refused(ConsumerError::with_source(
+            ConsumerErrorKind::InvalidConsumerType,
+            format!(
+                "consumer `{name}` of stream `{stream}` is not a pull consumer with explicit \
+                 acknowledgement"
+            ),
+        )));
+    }
+    let Some(fields) = config.as_object_mut() else {
+        return Ok(());
+    };
+
+    let mut changed = false;
+    let filters = if current.filter_subjects.is_empty() {
+        vec![current.filter_subject]
+    } else {
+        current.filter_subjects
+    };
+    let moved = filters != [named.filter_subject];
+    if moved {
+        fields.remove("filter_subjects");
+        fields.insert("filter_subject".to_owned(), named.filter_subject.into());
+        changed = true;
+    }
+    if let Some(ack_wait) = named.ack_wait.filter(|wait| *wait != current.ack_wait) {
+        let nanos = u64::try_from(ack_wait.as_nanos()).unwrap_or(u64::MAX);
+        fields.insert("ack_wait".to_owned(), nanos.into());
+        changed = true;
+    }
+    if let Some(max) = named
+        .max_ack_pending
+        .filter(|max| *max != current.max_ack_pending)
+    {
+        fields.insert("max_ack_pending".to_owned(), max.into());
+        changed = true;
+    }
+    if let Some(policy) = named
+        .deliver_policy
+        .filter(|policy| *policy != current.deliver_policy)
+    {
+        fields.remove("opt_start_seq");
+        fields.remove("opt_start_time");
+        if let Value::Object(policy) = serde_json::to_value(policy).map_err(unreadable)? {
+            fields.extend(policy);
+        }
+        changed = true;
+    }
+    if !changed {
+        return Ok(());
+    }
+    if moved {
+        warn_filter_moved(stream, name, &filters, named.filter_subject);
+    }
+
+    // The subject the client itself writes to, so a permission that lets it create the consumer
+    // lets it change it too.
+    let subject = match config["filter_subject"].as_str() {
+        Some(filter) if !filter.is_empty() => {
+            format!("CONSUMER.CREATE.{stream}.{name}.{filter}")
+        }
+        _ => format!("CONSUMER.CREATE.{stream}.{name}"),
+    };
+    let request = json!({ "stream_name": stream, "config": config, "action": "update" });
+    let response: Response<Value> = context
+        .request(subject, &request)
+        .await
+        .map_err(|err| refused(ConsumerError::with_source(ConsumerErrorKind::Request, err)))?;
+    match response {
+        Response::Ok(_) => Ok(()),
+        Response::Err { error } => Err(refused(ConsumerError::new(ConsumerErrorKind::JetStream(
+            error,
+        )))),
+    }
+}
+
+fn refused(err: ConsumerError) -> NatsError {
+    NatsError::JetStream(Box::new(err))
+}
+
+/// The error of a strict create as the plain create words it, so a refusal reads the same whether
+/// the consumer is durable or not.
+fn refused_strict(err: &ConsumerCreateStrictError) -> NatsError {
+    let kind = match err.kind() {
+        ConsumerCreateStrictErrorKind::TimedOut => ConsumerErrorKind::TimedOut,
+        ConsumerCreateStrictErrorKind::Request => ConsumerErrorKind::Request,
+        ConsumerCreateStrictErrorKind::InvalidConsumerType => {
+            ConsumerErrorKind::InvalidConsumerType
+        }
+        ConsumerCreateStrictErrorKind::InvalidName => ConsumerErrorKind::InvalidName,
+        ConsumerCreateStrictErrorKind::JetStream(error) => ConsumerErrorKind::JetStream(error),
+        _ => ConsumerErrorKind::Other,
+    };
+    refused(ConsumerError::with_source(kind, err.to_string()))
+}
+
+fn unreadable(err: serde_json::Error) -> NatsError {
+    refused(ConsumerError::with_source(ConsumerErrorKind::Other, err))
+}

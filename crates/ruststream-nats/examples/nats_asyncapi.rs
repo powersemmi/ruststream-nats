@@ -186,7 +186,6 @@ mod tests {
                     "filterSubject": "orders.stored",
                     "ackWaitSeconds": 10.0,
                     "maxAckPending": 64,
-                    "deliverPolicy": "all",
                 },
             })
         );

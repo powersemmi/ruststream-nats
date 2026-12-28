@@ -155,7 +155,8 @@ impl Stream {
 
     /// Stores `message` the way a stream does: a repeated `Nats-Msg-Id` inside the duplicate
     /// window is acknowledged and not stored, and a stated expectation that does not hold
-    /// refuses the message.
+    /// refuses the message. The sequences are checked before the window, so a repeat that states a
+    /// stale one is refused; the last message id is checked after it.
     fn store(
         &mut self,
         message: &async_nats::Message,
@@ -164,16 +165,6 @@ impl Stream {
         let now = Instant::now();
         self.message_ids
             .retain(|_, (_, at)| now.duration_since(*at) < DUPLICATE_WINDOW);
-        let message_id = text(headers, MESSAGE_ID);
-        if let Some(id) = &message_id
-            && let Some((sequence, _)) = self.message_ids.get(id)
-        {
-            return Ok(Stored {
-                stream: self.name.clone(),
-                sequence: *sequence,
-                duplicate: true,
-            });
-        }
         if let Some(expected) = number(headers, EXPECTED_LAST_SEQUENCE)?
             && expected != self.last_sequence
         {
@@ -192,6 +183,16 @@ impl Stream {
                 ));
             }
         }
+        let message_id = text(headers, MESSAGE_ID);
+        if let Some(id) = &message_id
+            && let Some((sequence, _)) = self.message_ids.get(id)
+        {
+            return Ok(Stored {
+                stream: self.name.clone(),
+                sequence: *sequence,
+                duplicate: true,
+            });
+        }
         if let Some(expected) = text(headers, EXPECTED_LAST_MESSAGE_ID)
             && self.last_message_id.as_deref() != Some(expected.as_str())
         {
@@ -206,10 +207,11 @@ impl Stream {
         self.last_sequence += 1;
         let sequence = self.last_sequence;
         self.subject_sequences.insert(subject.to_owned(), sequence);
-        if let Some(id) = message_id {
+        if let Some(id) = &message_id {
             self.message_ids.insert(id.clone(), (sequence, now));
-            self.last_message_id = Some(id);
         }
+        // A message without an id clears the last one, as on a server.
+        self.last_message_id = message_id;
         self.messages.push(StoredMessage {
             sequence,
             message: message.clone(),

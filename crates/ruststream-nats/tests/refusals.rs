@@ -22,7 +22,9 @@ use ruststream::runtime::PublishExt;
 use ruststream::testing::InProcess;
 use ruststream::{Broker, ConnectedBroker, OutgoingMessage};
 use ruststream_nats::prelude::*;
-use ruststream_nats::{ConnectedNatsBroker, NatsError, NatsPublish, NatsRequest};
+use ruststream_nats::{
+    ConnectedNatsBroker, JetStreamPublisher, NatsError, NatsPublish, NatsRequest,
+};
 
 use crate::live;
 use crate::raw::{raw, refusal, request, store};
@@ -97,6 +99,8 @@ async fn stream_refusals(broker: &ConnectedNatsBroker) {
         assert_eq!(kind, expected);
     }
 
+    a_repeated_id_beside_an_expectation(&publisher).await;
+
     let elsewhere = broker.publisher(JetStreamPublish::default().expect_stream("SOMEWHERE_ELSE"));
     for (publisher, subject, expected) in [
         (&elsewhere, SUBJECT, StreamPublishKind::Other),
@@ -123,6 +127,60 @@ async fn stream_refusals(broker: &ConnectedNatsBroker) {
     .expect_err("over max_payload");
     let kind = client_error::<StreamPublishError>(refusal(&err)).kind();
     assert_eq!(kind, StreamPublishKind::MaxPayloadExceeded);
+}
+
+/// The stream checks the sequences before the duplicate window and the last message id after it,
+/// and a message without an id leaves the stream without a last one.
+async fn a_repeated_id_beside_an_expectation(publisher: &JetStreamPublisher) {
+    let repeat = JetStreamOptions {
+        message_id: Some("entry-1".into()),
+        ..JetStreamOptions::default()
+    };
+    for stale in [
+        JetStreamOptions {
+            expect_last_sequence: Some(0),
+            ..repeat.clone()
+        },
+        JetStreamOptions {
+            expect_last_subject_sequence: Some(7),
+            ..repeat.clone()
+        },
+    ] {
+        let err = store(publisher, SUBJECT, b"1", stale)
+            .await
+            .expect_err("a repeat with a stale sequence is refused");
+        let kind = client_error::<StreamPublishError>(refusal(&err)).kind();
+        assert_eq!(kind, StreamPublishKind::WrongLastSequence);
+    }
+    let stored = store(
+        publisher,
+        SUBJECT,
+        b"1",
+        JetStreamOptions {
+            expect_last_message_id: Some("entry-0".into()),
+            ..repeat
+        },
+    )
+    .await
+    .expect("a repeat is acknowledged before the last message id is checked");
+    assert!(stored.duplicate);
+
+    store(publisher, SUBJECT, b"2", JetStreamOptions::default())
+        .await
+        .expect("stored");
+    let err = store(
+        publisher,
+        SUBJECT,
+        b"3",
+        JetStreamOptions {
+            expect_last_message_id: Some("entry-1".into()),
+            ..JetStreamOptions::default()
+        },
+    )
+    .await
+    .expect_err("the last message carried no id");
+    let kind = client_error::<StreamPublishError>(refusal(&err)).kind();
+    assert_eq!(kind, StreamPublishKind::WrongLastMessageId);
 }
 
 /// What the client refuses on a plain publish and on a request.

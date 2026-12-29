@@ -1,7 +1,7 @@
 ---
 title: Lifecycle
 sidebar_position: 3
-description: "NatsBroker::new records configuration, connect dials, startup subscribes each subject or creates each consumer, and shutdown drains."
+description: "NatsBroker::new records configuration, connect dials, startup subscribes each subject or opens each consumer, and shutdown drains."
 ---
 
 import {Diagram} from '@site/src/components/Diagrams';
@@ -17,7 +17,7 @@ export const words = {
   "config": ["Addresses and", "options, no I/O"],
   "dial": ["Dial with the", "connect options"],
   "core": ["Each Core subscription:", "SUB, then a flush"],
-  "jetstream": ["Each JetStream one:", "find the stream,", "create the consumer"],
+  "jetstream": ["Each JetStream one:", "find the stream,", "create or keep the consumer"],
   "drain": ["Mark closed,", "then drain"],
   "afterShutdown": ["A publisher that outlives the connection", "answers NatsError::Closed, never a silent success"],
   "connect": "connect(self)",
@@ -27,7 +27,7 @@ export const words = {
 # Lifecycle
 
 [`NatsBroker::new`](../components/broker/index.md) records configuration, connect dials, startup
-subscribes each subject or creates each consumer, and shutdown drains.
+subscribes each subject or opens each consumer, and shutdown drains.
 
 <Diagram name="lifecycle" words={words} />
 
@@ -39,8 +39,8 @@ with those options, and a server it cannot reach fails the start with `NatsError
 Each subscription's [descriptor](../components/subscriptions/index.md) resolves once, against the
 connected broker. A Core subscription sends `SUB` and waits until it is written to the connection,
 not until the server confirms it. A producer on another connection can publish before the server has
-registered the subscription, and that message does not reach it. A JetStream subscription looks its stream up by name and creates its pull consumer, both
-requests the server answers. A stream that does not exist fails the start with
+registered the subscription, and that message does not reach it. A JetStream subscription looks its stream up by name and creates its pull consumer, or keeps the
+durable one that is there, all requests the server answers. A stream that does not exist fails the start with
 `NatsError::JetStream`.
 
 [Shutdown](../components/broker/shutdown.md) marks the connection closed first, so a publisher

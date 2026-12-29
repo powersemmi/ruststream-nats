@@ -595,7 +595,8 @@ impl JetStreamSubject {
         self
     }
 
-    /// How long one fetch waits before delivering a partial (or retrying an empty) batch.
+    /// How long a fetch of a batch that finds nothing waits, and how long a batch gathered from
+    /// several fetches may take. A fetch takes what is there without waiting to fill up.
     /// Defaults to 5 seconds, or to the consumer's `max_expires` where that is less; a value named
     /// here above `max_expires` fails the first batch read and ends the batch stream. Has no
     /// effect on the per-message [`Subscriber::stream`](ruststream::Subscriber::stream) path.

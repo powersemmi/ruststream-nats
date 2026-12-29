@@ -127,7 +127,7 @@ subject 就是消费者的过滤条件，所以 `fulfil` 只从 `ORDERS` 中读�
 </Tabs>
 
 挂载点指定批的大小：`batch(100)` 在一次拉取中向服务器请求最多一百条消息。
-描述符上的 [`pull_expires`](api:ruststream_nats::JetStreamSubject::pull_expires) 决定一次拉取等待它们多久，这里是一秒，之后交出一个较小的批。
+描述符上的 [`pull_expires`](api:ruststream_nats::JetStreamSubject::pull_expires) 决定没有消息可取的拉取等待多久，这里是一秒；已有的消息会立刻以较小的批交给处理器。
 默认值是五秒。
 
 `fulfil` 的回复通过 Core NATS 发布，这是 Broker 的默认方式。

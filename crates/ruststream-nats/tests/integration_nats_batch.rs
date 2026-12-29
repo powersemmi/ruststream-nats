@@ -11,15 +11,15 @@ use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::time::Duration;
 
-use async_nats::jetstream::consumer::pull;
+use async_nats::jetstream::consumer::{PriorityPolicy, pull};
 use async_nats::jetstream::stream::Config as StreamConfig;
-use futures::{FutureExt, StreamExt};
+use futures::{FutureExt, Stream, StreamExt};
 use ruststream::runtime::{PublishExt, RustStreamError, SubscriptionEnd};
 use ruststream::{BatchSubscriber, ConnectedBroker, IncomingMessage, Settle, Subscriber};
 use ruststream_nats::prelude::*;
-use ruststream_nats::{NatsPublish, NonZeroDuration};
+use ruststream_nats::{NatsError, NatsMessage, NatsPublish, NonZeroDuration};
 use serde::{Deserialize, Serialize};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::fixtures::{JetStreamFixture, connect_or_skip, next_delivery};
 use crate::lent::Lent;
@@ -410,6 +410,168 @@ async fn batches_with_a_pull_expiry_above_max_expires_fail_once_and_end() {
     // The limit itself is within the limit.
     let named = limited(&fx).pull_expires(NonZeroDuration::from_secs(nonzero!(2)));
     assert_eq!(first_batch(&fx, named, nonzero!(5)).await, 1);
+    fx.teardown().await;
+}
+
+/// The errors the batches yield within `window`; anything else they yield fails the test.
+async fn refusals_within<S>(batches: &mut S, window: Duration) -> usize
+where
+    S: Stream<Item = Result<Vec<NatsMessage>, NatsError>> + Unpin,
+{
+    let until = Instant::now() + window;
+    let mut refusals = 0;
+    // The deadline is checked by hand too: a stream that is always ready never lets a timeout fire.
+    while Instant::now() < until {
+        let Ok(item) = timeout_at(until, batches.next()).await else {
+            break;
+        };
+        assert!(matches!(item, Some(Err(_))), "a pull was not refused");
+        refusals += 1;
+    }
+    refusals
+}
+
+// The server answers a pull it refuses at once, and the client refuses one for a pinned consumer
+// without asking, so a failed pull has to wait before the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_pull_is_asked_again_after_a_growing_pause() {
+    let Some(fx) = JetStreamFixture::open("batch", "pinned").await else {
+        return;
+    };
+    operators_limits(
+        &fx,
+        pull::Config {
+            priority_policy: PriorityPolicy::PinnedClient,
+            priority_groups: vec!["g".to_owned()],
+            priority_timeout: Duration::from_secs(30),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let mut consumer = fx
+        .connected
+        .subscribe_with(limited(&fx))
+        .await
+        .expect("the start failed");
+    {
+        let batches = pin!(consumer.batches(nonzero!(5)));
+        let mut batches = Lent::new(batches);
+        // Refusals at 0, 0.1, 0.3 and 0.7 s; the next one is at 1.5 s.
+        let refusals = refusals_within(&mut batches, Duration::from_millis(1200)).await;
+        assert!((3..=5).contains(&refusals), "{refusals} refusals");
+    }
+    fx.teardown().await;
+}
+
+/// A pull request of another reader, left waiting on the consumer of [`limited`].
+async fn waiting_pull(fx: &JetStreamFixture) -> async_nats::Subscriber {
+    let client = fx.connected.jetstream().client().clone();
+    let inbox = client.new_inbox();
+    let answers = client
+        .subscribe(inbox.clone())
+        .await
+        .expect("subscribing to the inbox failed");
+    client
+        .publish_with_reply(
+            format!("$JS.API.CONSUMER.MSG.NEXT.{}.it-limits", fx.stream),
+            inbox,
+            r#"{"batch":1,"expires":60000000000}"#.into(),
+        )
+        .await
+        .expect("the other reader's pull failed");
+    answers
+}
+
+// The pause falls back once a message arrives: a refusal after that is asked again as soon as the
+// first one was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pause_starts_over_after_a_delivery() {
+    let Some(fx) = JetStreamFixture::open("batch", "waiting").await else {
+        return;
+    };
+    operators_limits(
+        &fx,
+        pull::Config {
+            max_waiting: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut consumer = fx
+        .connected
+        .subscribe_with(limited(&fx))
+        .await
+        .expect("the start failed");
+    {
+        let batches = pin!(consumer.batches(nonzero!(1)));
+        let mut batches = Lent::new(batches);
+
+        let mut other = waiting_pull(&fx).await;
+        let refusals = refusals_within(&mut batches, Duration::from_millis(1800)).await;
+        assert!((3..=6).contains(&refusals), "{refusals} refusals");
+
+        // The first goes to the other reader's pull, the second is left for the subscription.
+        fx.publish(LEAF, b"theirs").await;
+        fx.publish(LEAF, b"ours").await;
+        timeout(WAIT, other.next()).await.expect("no delivery");
+        let batch = timeout(Duration::from_secs(6), batches.next())
+            .await
+            .expect("timed out waiting for batch")
+            .expect("stream ended")
+            .expect("batch error");
+        for delivery in batch {
+            assert_eq!(delivery.payload(), b"ours");
+            delivery.ack().await.expect("ack failed");
+        }
+
+        let _other = waiting_pull(&fx).await;
+        // Refusals at 0, 0.1 and 0.3 s of a pause that started over.
+        let refusals = refusals_within(&mut batches, Duration::from_millis(600)).await;
+        assert!(refusals >= 3, "{refusals} refusals");
+    }
+    fx.teardown().await;
+}
+
+// One batch is gathered from as many pulls as `max_batch` asks for, and a trickle keeps every one
+// of them served, so the first pull's `pull_expires` bounds the gathering.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_gathered_from_several_pulls_closes_at_pull_expires() {
+    let Some(fx) = JetStreamFixture::open("batch", "trickle").await else {
+        return;
+    };
+    operators_limits(
+        &fx,
+        pull::Config {
+            max_batch: 1,
+            max_ack_pending: 10_000,
+            ..Default::default()
+        },
+    )
+    .await;
+    let publisher = fx.connected.publisher(NatsPublish);
+    let subject = fx.subject(LEAF);
+    let trickle = tokio::spawn(async move {
+        for i in 0..2000u16 {
+            publisher
+                .message(&raw(i.to_be_bytes()))
+                .to(&subject)
+                .publish()
+                .await
+                .expect("publish failed");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    });
+
+    let descriptor = limited(&fx).pull_expires(NonZeroDuration::from_millis(nonzero!(500)));
+    let len = first_batch(&fx, descriptor, nonzero!(5000)).await;
+
+    assert!(
+        !trickle.is_finished(),
+        "the batch waited for the trickle to end"
+    );
+    assert!(len > 1, "one pull closed the batch");
+    trickle.abort();
     fx.teardown().await;
 }
 

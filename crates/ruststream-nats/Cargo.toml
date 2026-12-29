@@ -37,7 +37,11 @@ ruststream = { workspace = true, features = ["conformance", "testing", "macros",
 ruststream-example-suite = { git = "https://github.com/powersemmi/ruststream", branch = "main" }
 serde.workspace = true
 serde_json.workspace = true
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+# `with_ansi` is there without the `ansi` feature from 0.3.19 on.
+tracing-subscriber = { version = "0.3.19", default-features = false, features = ["fmt", "std"] }
+# Not used directly: `sharded-slab` under `tracing-subscriber` asks for `lazy_static` 1 and does not
+# compile with a release before 1.0.2.
+lazy_static = "1.0.2"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
 
 [dependencies]

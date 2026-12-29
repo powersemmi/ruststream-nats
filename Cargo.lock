@@ -1432,6 +1432,7 @@ dependencies = [
  "async-nats",
  "bytes",
  "futures",
+ "lazy_static",
  "pin-project-lite",
  "ruststream",
  "ruststream-example-suite",

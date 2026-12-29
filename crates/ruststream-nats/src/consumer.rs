@@ -68,6 +68,17 @@ pub(crate) fn warn_filter_moved(
     );
 }
 
+/// Reports that a named ack wait does not act on a consumer whose `backoff` sets it.
+fn warn_backoff_wins(stream: &str, consumer: &str, backoff_ack_wait: Duration, named: Duration) {
+    tracing::warn!(
+        stream,
+        consumer,
+        backoff_ack_wait = ?backoff_ack_wait,
+        named_ack_wait = ?named,
+        "the consumer's backoff sets its ack wait, so the named one is not written"
+    );
+}
+
 /// Opens the pull consumer `named` describes on `stream`.
 pub(crate) async fn open(
     context: &Context,
@@ -81,7 +92,16 @@ pub(crate) async fn open(
         return stream
             .create_consumer(named.new_consumer())
             .await
-            .map_err(refused);
+            .map_err(|err| {
+                let consumer = named.durable.map_or_else(
+                    || "a consumer".to_owned(),
+                    |name| format!("consumer `{name}`"),
+                );
+                refused(ConsumerError::with_source(
+                    err.kind(),
+                    format!("creating {consumer} of stream `{stream_name}`: {err}"),
+                ))
+            });
     };
     // The strict create goes first: it makes a missing consumer and accepts a matching one, so
     // only a consumer that differs takes the right to read it. A server before 2.10 does not know
@@ -107,19 +127,43 @@ pub(crate) async fn open(
                 found = match lookup(context, stream_name, name).await {
                     Ok(Some(config)) => Some(config),
                     Err(unread) if exists => return Err(unread),
-                    _ => return Err(refused_strict(&err)),
+                    _ => {
+                        return Err(refused_strict(
+                            stream_name,
+                            name,
+                            named.filter_subject,
+                            &err,
+                        ));
+                    }
                 };
             }
-            Err(err) => return Err(refused_strict(&err)),
+            Err(err) => {
+                return Err(refused_strict(
+                    stream_name,
+                    name,
+                    named.filter_subject,
+                    &err,
+                ));
+            }
         }
     }
     if let Some(existing) = found {
         keep(context, stream_name, name, existing, named).await?;
     }
-    stream
-        .get_consumer(name)
-        .await
-        .map_err(NatsError::JetStream)
+    stream.get_consumer(name).await.map_err(|err| {
+        refused(ConsumerError::with_source(
+            ConsumerErrorKind::Request,
+            format!("{}: {err}", reading(stream_name, name)),
+        ))
+    })
+}
+
+/// What a failed read of a consumer was doing, and the right it takes.
+fn reading(stream: &str, name: &str) -> String {
+    format!(
+        "reading consumer `{name}` of stream `{stream}`, which takes the right to publish to \
+         `$JS.API.CONSUMER.INFO.{stream}.{name}`"
+    )
 }
 
 /// How long one pull of a batch from `consumer` waits. The server refuses a pull above the
@@ -156,18 +200,16 @@ async fn lookup(context: &Context, stream: &str, name: &str) -> Result<Option<Va
         .map_err(|err| {
             refused(ConsumerError::with_source(
                 ConsumerErrorKind::Request,
-                format!(
-                    "reading consumer `{name}` of stream `{stream}`, which takes the right to \
-                     publish to `$JS.API.CONSUMER.INFO.{stream}.{name}`: {err}"
-                ),
+                format!("{}: {err}", reading(stream, name)),
             ))
         })?;
     match response {
         Response::Ok(mut info) => Ok(Some(info["config"].take())),
         Response::Err { error } if error.error_code() == ErrorCode::CONSUMER_NOT_FOUND => Ok(None),
-        Response::Err { error } => Err(refused(ConsumerError::new(ConsumerErrorKind::JetStream(
-            error,
-        )))),
+        Response::Err { error } => Err(refused(ConsumerError::with_source(
+            ConsumerErrorKind::JetStream(error),
+            format!("reading consumer `{name}` of stream `{stream}`"),
+        ))),
     }
 }
 
@@ -180,7 +222,8 @@ async fn keep(
     mut config: Value,
     named: NamedSettings<'_>,
 ) -> Result<(), NatsError> {
-    let current: Config = serde_json::from_value(config.clone()).map_err(unreadable)?;
+    let current: Config =
+        serde_json::from_value(config.clone()).map_err(|err| unreadable(stream, name, &err))?;
     // Every delivery is acknowledged on its own: another kind of consumer would lose requeued
     // messages in silence.
     if current.deliver_subject.is_some() || current.ack_policy != AckPolicy::Explicit {
@@ -209,9 +252,15 @@ async fn keep(
         changed = true;
     }
     if let Some(ack_wait) = named.ack_wait.filter(|wait| *wait != current.ack_wait) {
-        let nanos = u64::try_from(ack_wait.as_nanos()).unwrap_or(u64::MAX);
-        fields.insert("ack_wait".to_owned(), nanos.into());
-        changed = true;
+        // The server takes the ack wait of a consumer with a `backoff` from its first step, so a
+        // write would change nothing and be made again at every start.
+        if current.backoff.is_empty() {
+            let nanos = u64::try_from(ack_wait.as_nanos()).unwrap_or(u64::MAX);
+            fields.insert("ack_wait".to_owned(), nanos.into());
+            changed = true;
+        } else {
+            warn_backoff_wins(stream, name, current.ack_wait, ack_wait);
+        }
     }
     if let Some(max) = named
         .max_ack_pending
@@ -226,7 +275,9 @@ async fn keep(
     {
         fields.remove("opt_start_seq");
         fields.remove("opt_start_time");
-        if let Value::Object(policy) = serde_json::to_value(policy).map_err(unreadable)? {
+        if let Value::Object(policy) =
+            serde_json::to_value(policy).map_err(|err| unreadable(stream, name, &err))?
+        {
             fields.extend(policy);
         }
         changed = true;
@@ -246,16 +297,21 @@ async fn keep(
         }
         _ => format!("CONSUMER.CREATE.{stream}.{name}"),
     };
+    let changing = format!("changing consumer `{name}` of stream `{stream}`");
+    let right = format!("which takes the right to publish to `$JS.API.{subject}`");
     let request = json!({ "stream_name": stream, "config": config, "action": "update" });
-    let response: Response<Value> = context
-        .request(subject, &request)
-        .await
-        .map_err(|err| refused(ConsumerError::with_source(ConsumerErrorKind::Request, err)))?;
+    let response: Response<Value> = context.request(subject, &request).await.map_err(|err| {
+        refused(ConsumerError::with_source(
+            ConsumerErrorKind::Request,
+            format!("{changing}, {right}: {err}"),
+        ))
+    })?;
     match response {
         Response::Ok(_) => Ok(()),
-        Response::Err { error } => Err(refused(ConsumerError::new(ConsumerErrorKind::JetStream(
-            error,
-        )))),
+        Response::Err { error } => Err(refused(ConsumerError::with_source(
+            ConsumerErrorKind::JetStream(error),
+            changing,
+        ))),
     }
 }
 
@@ -265,7 +321,12 @@ fn refused(err: ConsumerError) -> NatsError {
 
 /// The error of a strict create as the plain create words it, so a refusal reads the same whether
 /// the consumer is durable or not.
-fn refused_strict(err: &ConsumerCreateStrictError) -> NatsError {
+fn refused_strict(
+    stream: &str,
+    name: &str,
+    filter: &str,
+    err: &ConsumerCreateStrictError,
+) -> NatsError {
     let kind = match err.kind() {
         ConsumerCreateStrictErrorKind::TimedOut => ConsumerErrorKind::TimedOut,
         ConsumerCreateStrictErrorKind::Request => ConsumerErrorKind::Request,
@@ -276,9 +337,27 @@ fn refused_strict(err: &ConsumerCreateStrictError) -> NatsError {
         ConsumerCreateStrictErrorKind::JetStream(error) => ConsumerErrorKind::JetStream(error),
         _ => ConsumerErrorKind::Other,
     };
-    refused(ConsumerError::with_source(kind, err.to_string()))
+    // A server that denies the publish answers nothing.
+    let right = if matches!(
+        kind,
+        ConsumerErrorKind::TimedOut | ConsumerErrorKind::Request
+    ) {
+        format!(
+            ", which takes the right to publish to \
+             `$JS.API.CONSUMER.CREATE.{stream}.{name}.{filter}`"
+        )
+    } else {
+        String::new()
+    };
+    refused(ConsumerError::with_source(
+        kind,
+        format!("creating consumer `{name}` of stream `{stream}`{right}: {err}"),
+    ))
 }
 
-fn unreadable(err: serde_json::Error) -> NatsError {
-    refused(ConsumerError::with_source(ConsumerErrorKind::Other, err))
+fn unreadable(stream: &str, name: &str, err: &serde_json::Error) -> NatsError {
+    refused(ConsumerError::with_source(
+        ConsumerErrorKind::Other,
+        format!("the settings of consumer `{name}` of stream `{stream}`: {err}"),
+    ))
 }

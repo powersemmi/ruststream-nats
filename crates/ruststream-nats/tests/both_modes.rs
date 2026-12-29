@@ -461,3 +461,141 @@ async fn the_typed_settings_direct_the_live_server() -> Result<(), Box<dyn Error
     broker.shutdown().await?;
     outcome
 }
+
+/// The stream of the forwarding scenario, its one subject, the subject the first handler reads and
+/// the one the second handler reports to.
+const FORWARDED: &str = "RS_BOTH_FORWARDED";
+const FORWARDED_SUBJECT: &str = "both-forwarded.orders";
+const FORWARD_INTAKE: &str = "both-forward-intake";
+const SEEN: &str = "both-forward-seen";
+
+/// Enough deliveries in one run for an order that varies between them to show itself.
+const FORWARDS: u64 = 64;
+
+/// The message id the second handler read from the headers of its delivery.
+#[derive(Debug, Outgoing, Serialize, Deserialize)]
+struct Seen {
+    order: u64,
+    message_id: Option<String>,
+}
+
+#[derive(OutSlot)]
+#[publishes(Order)]
+struct Forward;
+
+#[derive(OutSlot)]
+#[publishes(Seen)]
+struct Report;
+
+/// Publishes the order on with the headers it arrived with, under an id of its own.
+#[subscriber(CoreSubject::new(FORWARD_INTAKE))]
+async fn forward(
+    order: &Order,
+    ctx: &mut Context<'_>,
+    Out(out): Out<impl Publisher<Options = JetStreamOptions>, Forward>,
+) -> HandlerOutcome {
+    let sent = out
+        .message(order)
+        .to(FORWARDED_SUBJECT)
+        .with_headers(ctx.headers().clone())
+        .message_id(format!("new-{}", order.id))
+        .publish()
+        .await;
+    match sent {
+        Ok(()) => HandlerOutcome::ack(),
+        Err(_) => HandlerOutcome::drop(),
+    }
+}
+
+#[subscriber(JetStreamSubject::new(FORWARDED_SUBJECT, FORWARDED).durable("both-forwarded"))]
+async fn read_forwarded(
+    order: &Order,
+    ctx: &mut Context<'_>,
+    Out(report): Out<impl Publisher, Report>,
+) -> HandlerOutcome {
+    let seen = Seen {
+        order: order.id,
+        message_id: ctx.headers().get_str("nats-msg-id").map(str::to_owned),
+    };
+    match report.message(&seen).to(SEEN).publish().await {
+        Ok(()) => HandlerOutcome::ack(),
+        Err(_) => HandlerOutcome::drop(),
+    }
+}
+
+fn forwarding_app(url: &str) -> RustStream {
+    RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(NatsBroker::new(url), |b| {
+        b.include(forward)
+            .out(Forward, JetStreamPublish::default())
+            .include(read_forwarded)
+            .out(Report, Publish)
+    })
+}
+
+// The body is awaited on the test's own task; the harness's app carries no Send.
+#[allow(clippy::future_not_send)]
+async fn the_next_handler_reads_the_stated_id(tb: TestApp<()>) -> Result<(), Box<dyn Error>> {
+    for id in 0..FORWARDS {
+        let mut headers = HeaderMap::new();
+        headers.insert("Nats-Msg-Id", format!("old-{id}"));
+        tb.broker::<NatsBroker>()
+            .message(&Order { id })
+            .to(FORWARD_INTAKE)
+            .with_headers(headers)
+            .publish()
+            .await?;
+    }
+    tb.settle().await?;
+
+    let seen = tb.broker::<NatsBroker>().published::<Seen>(SEEN).decoded();
+    let old = seen
+        .iter()
+        .filter(|seen| seen.message_id == Some(format!("old-{}", seen.order)))
+        .count();
+    let new = seen
+        .iter()
+        .filter(|seen| seen.message_id == Some(format!("new-{}", seen.order)))
+        .count();
+    assert_eq!(
+        (new, old, seen.len() as u64),
+        (usize::try_from(FORWARDS)?, 0, FORWARDS),
+        "of {} deliveries the next handler read the stated id in {new} and the old one in {old}",
+        seen.len(),
+    );
+
+    tb.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_next_handler_reads_the_stated_id_in_process() -> Result<(), Box<dyn Error>> {
+    let tb = TestApp::start(forwarding_app("nats://localhost:4222")).await?;
+    the_next_handler_reads_the_stated_id(tb).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_next_handler_reads_the_stated_id_live() -> Result<(), Box<dyn Error>> {
+    let Some(url) = live::url("NATS_TEST_URL") else {
+        return Ok(());
+    };
+    let admin = NatsBroker::new(url.as_str()).connect().await?;
+    let jetstream = admin.jetstream();
+    let _ = jetstream.delete_stream(FORWARDED).await;
+    jetstream
+        .create_stream(StreamConfig {
+            name: FORWARDED.to_owned(),
+            subjects: vec![FORWARDED_SUBJECT.to_owned()],
+            ..StreamConfig::default()
+        })
+        .await?;
+
+    let outcome = async {
+        let tb = TestApp::start_live(forwarding_app(&url)).await?;
+        the_next_handler_reads_the_stated_id(tb).await
+    }
+    .await;
+
+    jetstream.delete_stream(FORWARDED).await?;
+    admin.shutdown().await?;
+    outcome
+}

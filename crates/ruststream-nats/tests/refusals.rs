@@ -20,7 +20,7 @@ use async_nats::{
 use bytes::BytesMut;
 use ruststream::runtime::PublishExt;
 use ruststream::testing::InProcess;
-use ruststream::{Broker, ConnectedBroker, OutgoingMessage};
+use ruststream::{Broker, ConnectedBroker, FromFramework, HeaderMap, OutgoingMessage, Publisher};
 use ruststream_nats::prelude::*;
 use ruststream_nats::{
     ConnectedNatsBroker, JetStreamPublisher, NatsError, NatsPublish, NatsRequest,
@@ -48,6 +48,32 @@ async fn refused_with_the_clients_kinds(broker: &ConnectedNatsBroker) {
     stream_refusals(broker).await;
     connection_refusals(broker).await;
     subscription_refusals(broker).await;
+    a_refused_message_keeps_the_headers_a_setting_replaces(broker).await;
+}
+
+/// The message handed back is the one sent, the header a stated setting would replace included.
+#[allow(clippy::future_not_send)]
+async fn a_refused_message_keeps_the_headers_a_setting_replaces(broker: &ConnectedNatsBroker) {
+    let publisher = broker.publisher(JetStreamPublish::default().expect_stream(STREAM));
+    let options = JetStreamOptions {
+        message_id: Some("entry-new".into()),
+        ..JetStreamOptions::default()
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert("Nats-Msg-Id", "entry-old");
+    headers.insert("Nats-Expected-Stream", "ELSEWHERE");
+    headers.insert("x-note", "line one\r\nline two");
+    let msg = OutgoingMessage::produced(SUBJECT, BytesMut::from(&b"{}"[..]))
+        .with_headers(headers.clone());
+
+    let refused = publisher
+        .send(msg, Some(&options), FromFramework::__VALUE)
+        .await
+        .expect_err("a newline has no NATS form");
+    let back = refused
+        .into_message()
+        .expect("the client never took the message");
+    assert_eq!(back.headers(), &headers);
 }
 
 #[allow(clippy::future_not_send)]

@@ -21,6 +21,7 @@ A delivery's headers are read with `ctx.headers()` or the [`Headers<T>`](api:rus
 A Core delivery that is a request carries its inbox as the `reply-to` header, which a [responder](../request-reply/responders.md) responds on.
 The `Nats-` headers of [JetStream](./jetstream-publish/index.md) are written by the policy and the publish steps.
 A `Nats-` header set by name does nothing: a header of the framework's map travels in lowercase, and the server reads these only under their exact names.
+A setting that states a value replaces a header of the same name, in any case, that the message carries, so a delivery forwarded with its headers leaves with one.
 State an id with [`message_id`](./jetstream-publish/message-id.md), a position with the [expect steps](./jetstream-publish/expectations.md) and a stream with [`expect_stream`](./jetstream-publish/expect-stream.md).
 
 ## Example

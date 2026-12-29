@@ -1086,3 +1086,47 @@ async fn a_named_ack_wait_is_not_written_over_the_consumers_backoff() {
     assert_eq!(config.ack_wait, Duration::from_secs(2));
     fx.teardown().await;
 }
+
+// A consumer can have a name and not be durable, and the server then discards it soon after its
+// last reader leaves. The service names a durable, so the position has to outlive the subscription.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_named_consumer_that_is_not_durable_becomes_durable() {
+    let Some(fx) = JetStreamFixture::open("consumer", "ephemeral").await else {
+        return;
+    };
+    operators_consumer(
+        &fx,
+        pull::Config {
+            name: Some("it-ephemeral".to_owned()),
+            filter_subject: fx.subject("ephemeral"),
+            max_deliver: 5,
+            inactive_threshold: Duration::from_secs(1),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let start = || {
+        fx.connected
+            .subscribe_with(fx.consumer("ephemeral").durable("it-ephemeral"))
+    };
+    drop(start().await.expect("the start failed"));
+
+    let config = consumer_info(&fx.connected, &fx.stream, "it-ephemeral")
+        .await
+        .config;
+    assert_eq!(config.durable_name.as_deref(), Some("it-ephemeral"));
+    assert_eq!(config.max_deliver, 5, "a setting nobody named was changed");
+
+    // Nothing announces that a consumer was not discarded, so its threshold is waited out.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let kept = consumer_info(&fx.connected, &fx.stream, "it-ephemeral")
+        .await
+        .config;
+    assert_eq!(kept.inactive_threshold, Duration::ZERO);
+
+    let mut writes = writes_to(&fx).await;
+    drop(start().await.expect("the second start failed"));
+    assert_eq!(changes_among(&mut writes), 0, "it was written again");
+    fx.teardown().await;
+}

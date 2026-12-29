@@ -87,8 +87,7 @@ pin_project! {
         max_request: usize,
         max_held: usize,
         due: usize,
-        // How long the first pull of a batch waits, and when that runs out for a batch that may
-        // take several.
+        // How long the first pull of a batch waits, and when that runs out.
         expires: Duration,
         deadline: Option<Instant>,
         // The pause after a failed pull and its length. Both live here because the runtime polls
@@ -168,9 +167,17 @@ where
                         error = %err,
                         "jetstream fetch error mid-batch; delivering the partial batch",
                     ),
-                    // An empty fetch only means `expires` elapsed with nothing pending.
+                    // An empty fetch means `expires` elapsed with nothing pending. Before that, the
+                    // server ends it at once where the pulls already waiting would take all that is
+                    // pending, and it would end the next one the same way.
                     None if slot.is_empty() => {
                         *this.batch = None;
+                        if this
+                            .deadline
+                            .is_some_and(|deadline| Instant::now() < deadline)
+                        {
+                            this.pause.set(Some(sleep(FIRST_PAUSE)));
+                        }
                         continue;
                     }
                     // A request served in full says nothing about what is left. A trickle serves
@@ -196,8 +203,7 @@ where
                     this.pause.set(None);
                 }
                 if slot.is_empty() {
-                    *this.deadline = (*this.max_request < this.size.get())
-                        .then(|| Instant::now() + *this.expires);
+                    *this.deadline = Instant::now().checked_add(*this.expires);
                 }
                 // The server holds a request it cannot serve in full until it expires, so one asks
                 // for no more than the consumer may leave unacknowledged.

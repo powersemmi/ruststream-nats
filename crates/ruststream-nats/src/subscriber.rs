@@ -297,10 +297,11 @@ impl BatchSubscriber for NatsSubscriber {
     /// several, none above the consumer's `max_batch`), and never more than the consumer's
     /// `max_ack_pending`. It takes what the consumer has and does not wait to fill up. A fetch that
     /// finds nothing waits [`pull_expires`](crate::JetStreamSubject::pull_expires) and is sent again,
-    /// so a fill never hands over an empty batch; several pulls are gathered for no longer than that
-    /// from the first. Core NATS has no wire-level batching, so its batches are assembled on the client
-    /// by the framework's [`BufferedSubscriber`]: a batch closes at `size` deliveries or 10 ms
-    /// after its first one, whichever comes first.
+    /// so a fill never hands over an empty batch; one the server ends sooner, because the pulls
+    /// already waiting would take all that is pending, is sent again after 100 ms. Several pulls
+    /// are gathered for no longer than `pull_expires`. Core NATS has no wire-level batching,
+    /// so its batches are assembled on the client by the framework's [`BufferedSubscriber`]: a
+    /// batch closes at `size` deliveries or 10 ms after its first one, whichever comes first.
     ///
     /// # Errors
     ///

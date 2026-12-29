@@ -659,3 +659,69 @@ async fn a_service_under_fail_fast_stops_on_the_refused_batches() {
         "{stopped:?}"
     );
 }
+
+// The server answers a pull at once, and empty, when the pulls already waiting would take all that
+// is pending. That is no refusal, so nothing but a pause keeps the next pull from going out at
+// once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pull_answered_empty_before_it_expires_waits_before_the_next_one() {
+    let Some(fx) = JetStreamFixture::open("batch", "contended").await else {
+        return;
+    };
+    operators_limits(
+        &fx,
+        pull::Config {
+            max_ack_pending: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    fx.publish(LEAF, b"held").await;
+    fx.publish(LEAF, b"next").await;
+
+    let mut holder = fx
+        .connected
+        .subscribe_with(limited(&fx))
+        .await
+        .expect("the start failed");
+    let mut replica = fx
+        .connected
+        .subscribe_with(limited(&fx))
+        .await
+        .expect("the start failed");
+    {
+        let holding = pin!(holder.batches(nonzero!(1)));
+        let mut holding = Lent::new(holding);
+        // The consumer hands out nothing more until this one is settled.
+        let held = timeout(WAIT, holding.next())
+            .await
+            .expect("timed out waiting for batch")
+            .expect("stream ended")
+            .expect("batch error");
+        // Two pulls of other readers wait for the one message that is pending.
+        let _first = waiting_pull(&fx).await;
+        let _second = waiting_pull(&fx).await;
+        let mut pulls = fx
+            .connected
+            .jetstream()
+            .client()
+            .subscribe(format!("$JS.API.CONSUMER.MSG.NEXT.{}.it-limits", fx.stream))
+            .await
+            .expect("subscribing to the pulls failed");
+
+        let contending = pin!(replica.batches(nonzero!(5)));
+        let mut contending = Lent::new(contending);
+        let idle = timeout(Duration::from_secs(1), contending.next()).await;
+        assert!(idle.is_err(), "a full consumer handed a batch out");
+
+        let mut requests = 0;
+        while pulls.next().now_or_never().flatten().is_some() {
+            requests += 1;
+        }
+        assert!((2..=15).contains(&requests), "{requests} pulls in a second");
+        for delivery in held {
+            delivery.ack().await.expect("ack failed");
+        }
+    }
+    fx.teardown().await;
+}

@@ -241,10 +241,10 @@ async fn keep(
 
     // A consumer may have a name and not be durable. The server discards such a one once it was
     // idle for its threshold, and the position the service asks to keep goes with it.
-    let mut changed = current.durable_name.is_none();
-    if changed {
+    let discarded = current.durable_name.is_none();
+    let mut changed = discarded;
+    if discarded {
         fields.insert("durable_name".to_owned(), name.into());
-        fields.remove("inactive_threshold");
     }
     let filters = if current.filter_subjects.is_empty() {
         vec![current.filter_subject]
@@ -295,6 +295,26 @@ async fn keep(
         warn_filter_moved(stream, name, &filters, named.filter_subject);
     }
 
+    write(context, stream, name, &config).await?;
+    if discarded {
+        // Apart from the write above: the server sets the timer that discards the consumer by what
+        // the consumer was before a write, so one that made it durable and dropped the threshold
+        // at once would leave the timer running.
+        if let Some(fields) = config.as_object_mut() {
+            fields.remove("inactive_threshold");
+        }
+        write(context, stream, name, &config).await?;
+    }
+    Ok(())
+}
+
+/// Writes the configuration of the existing consumer `name`.
+async fn write(
+    context: &Context,
+    stream: &str,
+    name: &str,
+    config: &Value,
+) -> Result<(), NatsError> {
     // The subject the client itself writes to, so a permission that lets it create the consumer
     // lets it change it too.
     let subject = match config["filter_subject"].as_str() {

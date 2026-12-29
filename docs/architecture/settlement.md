@@ -92,5 +92,9 @@ At the cap, the delivery goes to the [dead-letter subject](../components/settlem
 as it arrived, payload and headers unchanged. With no dead-letter subject declared, a JetStream
 delivery is terminated with `+TERM`, and a Core one is let go.
 
-The crate declares nothing to the server: `max_deliver` stays unset, because JetStream has no
+A consumer the crate creates leaves `max_deliver` unset, because JetStream has no
 place to send a message that ran out of deliveries. The runtime's path covers both models.
+
+A consumer made apart from the service keeps its own `max_deliver`. Where that is below
+`max_attempts`, the server stops first, and the message is neither retried nor sent to the dead
+letter. Set `max_deliver` no lower than `max_attempts`, or leave it unlimited.

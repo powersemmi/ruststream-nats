@@ -15,6 +15,7 @@ use async_nats::jetstream::consumer::DeliverPolicy;
 use async_nats::jetstream::context::{
     PublishError as StreamError, PublishErrorKind as StreamErrorKind,
 };
+use async_nats::jetstream::message::PublishMessage;
 use async_nats::jetstream::stream::{ConsumerError, ConsumerErrorKind};
 use async_nats::{
     HeaderName, HeaderValue, PublishError as ClientError, PublishErrorKind as ClientErrorKind,
@@ -30,8 +31,9 @@ use tokio::time::Instant;
 use super::delivery::{BusDelivery, ConsumerState, DeliverySender, Feed, Release};
 use super::subject::{SubjectPattern, check_publish};
 use crate::consumer::{DEFAULT_ACK_WAIT, NamedSettings, warn_filter_moved};
-use crate::convert::headers_to_nats;
+use crate::convert::{headers_from_nats, headers_to_nats};
 use crate::error::NatsError;
+use crate::jetstream::Stated;
 
 /// The largest message a server takes unless it is configured otherwise, headers included.
 const MAX_PAYLOAD: usize = 1024 * 1024;
@@ -62,10 +64,10 @@ pub(crate) enum Origin {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum PublishMode<'a> {
     Core,
-    /// With the protocol headers the typed settings state, under the names the client writes.
+    /// With what the publisher and the typed settings state, under the names the client writes.
     /// They alone direct a stream: a header the application set by name is stored lowercase,
     /// which a server does not read.
-    JetStream(Option<&'a async_nats::HeaderMap>),
+    JetStream(Stated<'a>),
 }
 
 /// Where a stream stored a message.
@@ -680,14 +682,19 @@ impl Bus {
                 err,
             ))),
         })?;
-        let mut wire = headers_to_nats(headers)?;
-        if let PublishMode::JetStream(Some(directives)) = mode {
-            let wire = wire.get_or_insert_with(async_nats::HeaderMap::new);
-            for (name, values) in directives.iter() {
-                for value in values {
-                    wire.insert(name.clone(), value.clone());
-                }
+        let replaced = match mode {
+            PublishMode::Core => None,
+            PublishMode::JetStream(stated) => Some(stated.replaces()),
+        };
+        let mut wire = headers_to_nats(headers, |name| {
+            replaced.as_ref().is_some_and(|replaces| replaces(name))
+        })?;
+        if let PublishMode::JetStream(stated) = mode {
+            let mut message = PublishMessage::build();
+            if let Some(headers) = wire {
+                message = message.headers(headers);
             }
+            wire = stated.apply(message).outbound_message("").headers;
         }
         let header_length = wire.as_ref().map_or(0, |wire| {
             // `NATS/1.0\r\n`, one `name: value\r\n` per header, and the closing `\r\n`.
@@ -776,15 +783,8 @@ impl Bus {
                 None => Err(StreamError::new(StreamErrorKind::StreamNotFound)),
             })
             .map_err(|refusal| NatsError::JetStream(Box::new(refusal)))?;
-        let mut logged = headers.clone();
-        if let PublishMode::JetStream(Some(directives)) = mode {
-            for (name, values) in directives.iter() {
-                for value in values {
-                    let name: &str = name.as_ref();
-                    logged.insert(name.to_owned(), value.as_str().to_owned());
-                }
-            }
-        }
+        // The log holds what a subscriber reads off the wire.
+        let logged = headers_from_nats(message.headers.as_ref());
         state.log.entry(subject.to_owned()).or_default().push(
             RawMessage::new(subject.to_owned(), message.payload.clone()).with_headers(logged),
         );

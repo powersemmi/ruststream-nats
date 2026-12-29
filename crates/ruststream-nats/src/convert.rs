@@ -40,15 +40,17 @@ pub(crate) fn consumed<'msg>(error: NatsError) -> Refused<'msg> {
 ///
 /// Every publish surface of this crate goes through here, so what the client is handed is
 /// decided in one place. The headers are read in place, so a message whose headers have no NATS
-/// form comes back whole with the refusal.
+/// form comes back whole with the refusal. A header whose name `stated` accepts is left out, as
+/// [`headers_to_nats`] has it.
 ///
 /// # Errors
 ///
 /// Returns [`NatsError::Publish`] when a header has no NATS form; see [`headers_to_nats`].
 pub(crate) fn nats_parts(
     msg: OutgoingMessage<'_, BytesMut>,
+    stated: impl Fn(&str) -> bool,
 ) -> Result<(String, Bytes, Option<async_nats::HeaderMap>), Refused<'_>> {
-    match headers_to_nats(msg.headers()) {
+    match headers_to_nats(msg.headers(), stated) {
         Ok(headers) => {
             let (subject, payload, _) = msg.into_parts();
             Ok((subject.to_owned(), payload.freeze(), headers))
@@ -66,17 +68,24 @@ pub(crate) fn nats_parts(
 /// arrives without the header its sender set is a silent change of meaning - a routing key that
 /// is gone decides a different dispatch lane, an idempotency key that is gone stops deduplicating.
 ///
+/// A header whose name `stated` accepts is left out unread: the publish writes that name itself,
+/// and the client's map keeps two spellings of one name as two headers.
+///
 /// # Errors
 ///
 /// Returns [`NatsError::Publish`] naming the header and what is wrong with it.
 pub(crate) fn headers_to_nats(
     headers: &HeaderMap,
+    stated: impl Fn(&str) -> bool,
 ) -> Result<Option<async_nats::HeaderMap>, NatsError> {
     if headers.is_empty() {
         return Ok(None);
     }
     let mut map = async_nats::HeaderMap::new();
     for (name, value) in headers.iter() {
+        if stated(name) {
+            continue;
+        }
         // The fallible conversions on purpose: the `From` impls behind `insert` assert instead,
         // so a header carrying a newline would panic inside a publish.
         let header = HeaderName::from_str(name).map_err(|_| {
@@ -123,8 +132,10 @@ mod tests {
         let written_at = payload.as_ptr();
 
         let (subject, body, headers) =
-            nats_parts(OutgoingMessage::produced("orders.created", payload))
-                .expect("a message with no headers has a NATS form");
+            nats_parts(OutgoingMessage::produced("orders.created", payload), |_| {
+                false
+            })
+            .expect("a message with no headers has a NATS form");
 
         assert_eq!(subject, "orders.created");
         assert!(headers.is_none());
@@ -144,7 +155,7 @@ mod tests {
         let msg = OutgoingMessage::produced("orders.created", BytesMut::from(&b"{}"[..]))
             .with_headers(headers.clone());
 
-        let refused = nats_parts(msg).expect_err("a newline has no NATS form");
+        let refused = nats_parts(msg, |_| false).expect_err("a newline has no NATS form");
         let back = refused
             .into_message()
             .expect("the client never took the message, so it comes back");
@@ -156,7 +167,7 @@ mod tests {
 
     #[test]
     fn a_text_header_survives_the_conversion() {
-        let map = headers_to_nats(&one("x-tenant", "acme"))
+        let map = headers_to_nats(&one("x-tenant", "acme"), |_| false)
             .expect("plain text is what NATS headers carry")
             .expect("a non-empty map converts to a non-empty map");
         assert_eq!(map.get("x-tenant").map(HeaderValue::as_str), Some("acme"));
@@ -165,10 +176,24 @@ mod tests {
     #[test]
     fn an_empty_map_has_no_nats_form() {
         assert!(
-            headers_to_nats(&HeaderMap::new())
+            headers_to_nats(&HeaderMap::new(), |_| false)
                 .expect("an empty map is not an error")
                 .is_none()
         );
+    }
+
+    // A header that does not leave is not asked for a wire form.
+    #[test]
+    fn a_left_out_header_is_neither_written_nor_checked() {
+        let mut headers = one("nats-msg-id", "line one\r\nline two");
+        headers.insert("x-tenant", "acme");
+
+        let map = headers_to_nats(&headers, |name| name == "nats-msg-id")
+            .expect("the header with no wire form is not sent")
+            .expect("the other header is");
+
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get("x-tenant").map(HeaderValue::as_str), Some("acme"));
     }
 
     // Each of these panicked inside the publish before, because the conversions behind
@@ -181,7 +206,7 @@ mod tests {
             ("x:note", b"fine"),
             ("x-key", &[0xff, 0x01]),
         ] {
-            let err = headers_to_nats(&one(name, Bytes::copy_from_slice(value)))
+            let err = headers_to_nats(&one(name, Bytes::copy_from_slice(value)), |_| false)
                 .expect_err("this header has no NATS form");
             let message = err.to_string();
             assert!(

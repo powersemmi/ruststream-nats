@@ -1118,8 +1118,9 @@ async fn a_named_consumer_that_is_not_durable_becomes_durable() {
     assert_eq!(config.durable_name.as_deref(), Some("it-ephemeral"));
     assert_eq!(config.max_deliver, 5, "a setting nobody named was changed");
 
-    // Nothing announces that a consumer was not discarded, so its threshold is waited out.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Nothing announces that a consumer was not discarded, so the time is waited out: its own
+    // threshold, and the 5 to 6 s the server gives a consumer that is not durable and has none.
+    tokio::time::sleep(Duration::from_secs(8)).await;
     let kept = consumer_info(&fx.connected, &fx.stream, "it-ephemeral")
         .await
         .config;

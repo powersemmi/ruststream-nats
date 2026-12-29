@@ -15,6 +15,7 @@ A handler over `&[T]` is a batch handler, and [`batch(n)`](api:ruststream::runti
 On a [`JetStreamSubject`](./jetstream-subject.md) one batch is one pull request: the consumer asks the server for up to `n` messages.
 The fetch takes what the consumer has, up to `n`, and does not wait to fill the batch.
 A fetch that finds nothing waits for a message for [`pull_expires`](api:ruststream_nats::JetStreamSubject::pull_expires), 5 seconds by default, and is then sent again.
+The server ends such a fetch at once when the pulls of other replicas already wait for all that is pending; the next one is sent 100 ms later.
 `pull_expires` takes a [`NonZeroDuration`](api:ruststream_nats::NonZeroDuration), because a fetch that expires at once would spin.
 A consumer's `max_batch` below `n` makes one batch out of several pulls: it is handed over at `n`, when nothing is left, or once `pull_expires` has passed since the first pull.
 A batch never holds more than the consumer's [`max_ack_pending`](./max-ack-pending.md), even where `n` is larger.

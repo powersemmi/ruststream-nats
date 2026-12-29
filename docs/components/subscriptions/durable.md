@@ -21,6 +21,7 @@ The subject is always named, through the [filter](./filter-subject.md), and a st
 The server fixes the [deliver policy](./deliver-policy.md) at creation, so naming another one fails startup.
 Removing a setting from the code therefore leaves the consumer's value in place; change it in the code or with `nats consumer edit`.
 The consumer has to be a pull consumer with explicit acknowledgement.
+One with the same name that is not durable becomes durable and loses its `inactive_threshold`, so the server keeps it while the service is down.
 A consumer that is missing, or that has exactly the settings the service would create it with, starts without the right to read it.
 Any other one is read first, which takes the right to publish to `$JS.API.CONSUMER.INFO.<stream>.<name>`; without it startup fails and names that subject.
 A server older than 2.10 is asked for the consumer on every start, so there the account always needs the right.

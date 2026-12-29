@@ -13,8 +13,12 @@ use std::cell::Cell;
 use async_nats::Subject;
 use async_nats::jetstream::{self, message::PublishMessage, stream::Config as StreamConfig};
 use bytes::Bytes;
-use ruststream::{Broker, BytesMut, ConnectedBroker, FromFramework, OutgoingMessage, Publisher};
-use ruststream_nats::{ConnectedNatsBroker, JetStreamPublish, NatsBroker, NatsPublish};
+use ruststream::{
+    Broker, BytesMut, ConnectedBroker, FromFramework, HeaderMap, OutgoingMessage, Publisher,
+};
+use ruststream_nats::{
+    ConnectedNatsBroker, JetStreamOptions, JetStreamPublish, NatsBroker, NatsPublish,
+};
 
 use crate::live;
 
@@ -38,6 +42,10 @@ const ALLOWED_PER_PUBLISH: usize = 2;
 /// Blocks a stream publish may allocate over the client's own: the destination, and one block
 /// this crate has always cost on this path, whatever the options say.
 const ALLOWED_PER_STREAM_PUBLISH: usize = 3;
+
+/// Blocks a stream publish with headers and a stated message id may allocate over the client's
+/// own. A setting whose name the headers do not carry costs what it did before them.
+const ALLOWED_PER_STATED_PUBLISH: usize = 3;
 
 /// Counts this thread's allocations. A thread-local count rather than a global one: the client
 /// drives its connection on tasks of its own, and their allocations are none of this
@@ -201,6 +209,100 @@ async fn a_stream_publish_that_asks_for_no_status_costs_no_more_than_its_destina
     assert!(
         over_the_client <= ALLOWED_PER_STREAM_PUBLISH,
         "a publish may allocate {ALLOWED_PER_STREAM_PUBLISH} blocks over the client and allocated \
+         {over_the_client}, over the client's own {raw} for {RUNS} publishes",
+    );
+    connected.shutdown().await.expect("shutdown");
+}
+
+/// The headers of the application's own, none under a name a setting states.
+const HEADERS: [(&str, &str); 3] = [("x-tenant", "acme"), ("x-region", "eu"), ("x-trace", "t-1")];
+
+const STATED_STREAM: &str = "PUBLISH_ALLOCATIONS_STATED";
+const STATED_SUBJECT: &str = "publish.allocations.stated";
+
+/// A stream publish with headers and a message id pays no block for looking the id's name up
+/// among the headers.
+#[tokio::test]
+async fn a_stated_message_id_beside_other_headers_costs_no_block_of_its_own() {
+    let Some(connected) = connected_or_skip().await else {
+        return;
+    };
+    let context = jetstream::new(connected.client());
+    let _ = context.delete_stream(STATED_STREAM).await;
+    context
+        .create_stream(StreamConfig {
+            name: STATED_STREAM.to_owned(),
+            subjects: vec![STATED_SUBJECT.to_owned()],
+            ..StreamConfig::default()
+        })
+        .await
+        .expect("create the stream");
+    let publisher = connected.publisher(JetStreamPublish::default());
+    let options = JetStreamOptions {
+        message_id: Some("order-7".into()),
+        ..JetStreamOptions::default()
+    };
+
+    let raw_once = async |body: Bytes| {
+        let mut headers = async_nats::HeaderMap::new();
+        for (name, value) in HEADERS {
+            headers.insert(name, value);
+        }
+        context
+            .send_publish(
+                Subject::from_static(STATED_SUBJECT),
+                PublishMessage::build()
+                    .payload(body)
+                    .headers(headers)
+                    .message_id("order-7"),
+            )
+            .await
+            .expect("publish")
+            .await
+            .expect("stored");
+    };
+    let message = || {
+        let mut headers = HeaderMap::new();
+        for (name, value) in HEADERS {
+            headers.insert(name, value);
+        }
+        OutgoingMessage::produced(STATED_SUBJECT, BytesMut::from(BODY)).with_headers(headers)
+    };
+    for _ in 0..16 {
+        raw_once(Bytes::from_static(BODY)).await;
+        publisher
+            .send(message(), Some(&options), FromFramework::__VALUE)
+            .await
+            .expect("publish");
+    }
+
+    let raw_bodies: Vec<Bytes> = (0..RUNS).map(|_| Bytes::from_static(BODY)).collect();
+    let ours: Vec<OutgoingMessage<'_, BytesMut>> = (0..RUNS).map(|_| message()).collect();
+
+    let before = allocations();
+    for body in raw_bodies {
+        raw_once(body).await;
+    }
+    let raw = allocations() - before;
+
+    let before = allocations();
+    for msg in ours {
+        publisher
+            .send(msg, Some(&options), FromFramework::__VALUE)
+            .await
+            .expect("publish");
+    }
+    let wrapped = allocations() - before;
+
+    println!("stated publish: {wrapped} blocks, the client's own {raw}, {RUNS} publishes");
+    let over_the_client = wrapped.saturating_sub(raw) / RUNS;
+    context
+        .delete_stream(STATED_STREAM)
+        .await
+        .expect("delete the stream");
+    assert!(
+        over_the_client <= ALLOWED_PER_STATED_PUBLISH,
+        "a publish may allocate {ALLOWED_PER_STATED_PUBLISH} blocks over the client and allocated \
          {over_the_client}, over the client's own {raw} for {RUNS} publishes",
     );
     connected.shutdown().await.expect("shutdown");

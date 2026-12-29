@@ -16,12 +16,17 @@ use std::fmt::{Debug, Formatter};
 use std::future::{Future, ready};
 use std::sync::Arc;
 
+use async_nats::header::{
+    NATS_EXPECTED_LAST_MESSAGE_ID, NATS_EXPECTED_LAST_SEQUENCE,
+    NATS_EXPECTED_LAST_SUBJECT_SEQUENCE, NATS_EXPECTED_STREAM, NATS_MESSAGE_ID,
+};
 use async_nats::jetstream::Context;
 #[cfg(feature = "testing")]
 use async_nats::jetstream::context::{
     PublishError as StreamError, PublishErrorKind as StreamErrorKind,
 };
 use async_nats::jetstream::message::PublishMessage;
+use async_nats::{HeaderName, HeaderValue};
 use bytes::BytesMut;
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::{Binding, Bindings};
@@ -62,6 +67,10 @@ pub use async_nats::jetstream::publish::PublishAck;
 ///
 /// The fields are public because a test names the value the publish carried, as
 /// `tb.out::<Marker>().assert_called_once().with_options(&JetStreamOptions { .. })`.
+///
+/// A field that is set replaces a header of the same name, in any case, that the message carries:
+/// a delivery forwarded with its headers leaves with the stated value alone. A header no setting
+/// states travels on as it is.
 ///
 /// # Examples
 ///
@@ -192,22 +201,90 @@ impl PartialEq for OnStatus {
 
 impl Eq for OnStatus {}
 
+/// What a setting states for its protocol header. An empty text is a stated value.
+enum Stating<'a> {
+    Text(&'a str),
+    Number(u64),
+}
+
 impl JetStreamOptions {
-    /// Writes the fields this value set onto one outgoing `JetStream` message.
-    pub(crate) fn apply(&self, mut message: PublishMessage) -> PublishMessage {
-        if let Some(id) = &self.message_id {
-            message = message.message_id(id);
+    /// Folds the fields that are set, each with its protocol name. The one place a field meets
+    /// its name: what a publish writes and which headers of the message it leaves out both come
+    /// from here. A fold, so it compiles to a branch per field.
+    fn fold_stated<'a, T>(
+        &'a self,
+        init: T,
+        fold: &mut impl FnMut(T, &'static HeaderName, Stating<'a>) -> T,
+    ) -> T {
+        let Self {
+            message_id,
+            expect_last_sequence,
+            expect_last_subject_sequence,
+            expect_last_message_id,
+            status: _,
+        } = self;
+        let mut acc = init;
+        if let Some(id) = message_id {
+            acc = fold(acc, &NATS_MESSAGE_ID, Stating::Text(id));
         }
-        if let Some(sequence) = self.expect_last_sequence {
-            message = message.expected_last_sequence(sequence);
+        if let Some(sequence) = *expect_last_sequence {
+            let value = Stating::Number(sequence);
+            acc = fold(acc, &NATS_EXPECTED_LAST_SEQUENCE, value);
         }
-        if let Some(sequence) = self.expect_last_subject_sequence {
-            message = message.expected_last_subject_sequence(sequence);
+        if let Some(sequence) = *expect_last_subject_sequence {
+            let value = Stating::Number(sequence);
+            acc = fold(acc, &NATS_EXPECTED_LAST_SUBJECT_SEQUENCE, value);
         }
-        if let Some(id) = &self.expect_last_message_id {
-            message = message.expected_last_message_id(id);
+        if let Some(id) = expect_last_message_id {
+            acc = fold(acc, &NATS_EXPECTED_LAST_MESSAGE_ID, Stating::Text(id));
         }
-        message
+        acc
+    }
+}
+
+/// What one `JetStream` publish states: the publisher's declaration and the call's settings.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Stated<'a> {
+    policy: &'a JetStreamPublish,
+    options: Option<&'a JetStreamOptions>,
+}
+
+impl<'a> Stated<'a> {
+    fn fold<T>(self, init: T, mut fold: impl FnMut(T, &'static HeaderName, Stating<'a>) -> T) -> T {
+        let acc = self.policy.fold_stated(init, &mut fold);
+        match self.options {
+            Some(options) => options.fold_stated(acc, &mut fold),
+            None => acc,
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        self.fold(true, |_, _, _| false)
+    }
+
+    /// The test for a header the publish writes itself, under this name in any case. The names
+    /// are read once, so each header of the message costs their comparison alone.
+    pub(crate) fn replaces(self) -> impl Fn(&str) -> bool {
+        // One place per field of the two declarations.
+        let mut names: [Option<&'static str>; 5] = [None; 5];
+        self.fold(0, |at, name, _| {
+            names[at] = Some(name.as_ref());
+            at + 1
+        });
+        move |header| {
+            names
+                .iter()
+                .map_while(|name| *name)
+                .any(|name| name.eq_ignore_ascii_case(header))
+        }
+    }
+
+    /// Writes the protocol headers onto one outgoing `JetStream` message.
+    pub(crate) fn apply(self, message: PublishMessage) -> PublishMessage {
+        self.fold(message, |message, name, value| match value {
+            Stating::Text(text) => message.header(name.clone(), text),
+            Stating::Number(number) => message.header(name.clone(), HeaderValue::from(number)),
+        })
     }
 }
 
@@ -371,17 +448,23 @@ pub struct JetStreamPublish {
 
 impl JetStreamPublish {
     /// Requires the subject to be served by the named stream. The server rejects the publish
-    /// otherwise, so a misrouted subject surfaces as an error rather than a silent write.
+    /// otherwise, so a misrouted subject surfaces as an error rather than a silent write. It
+    /// replaces a `Nats-Expected-Stream` header, in any case, that a message carries.
     pub fn expect_stream(mut self, stream: impl Into<String>) -> Self {
         self.stream = Some(stream.into());
         self
     }
 
-    /// Applies the publisher's own declaration to one outgoing `JetStream` message.
-    fn apply(&self, message: PublishMessage) -> PublishMessage {
-        match &self.stream {
-            Some(stream) => message.expected_stream(stream),
-            None => message,
+    /// The declaration's part of [`JetStreamOptions::fold_stated`].
+    fn fold_stated<'a, T>(
+        &'a self,
+        init: T,
+        fold: &mut impl FnMut(T, &'static HeaderName, Stating<'a>) -> T,
+    ) -> T {
+        let Self { stream } = self;
+        match stream {
+            Some(stream) => fold(init, &NATS_EXPECTED_STREAM, Stating::Text(stream)),
+            None => init,
         }
     }
 }
@@ -603,17 +686,23 @@ impl JetStreamPublisher {
             return Err(refused(error, msg));
         }
 
-        let (subject, payload, headers) = nats_parts(msg)?;
+        let stated = Stated {
+            policy: &self.policy,
+            options,
+        };
+        // Two calls, so a publish that states nothing does not look at the header names.
+        let (subject, payload, headers) = if stated.is_empty() {
+            nats_parts(msg, |_| false)?
+        } else {
+            nats_parts(msg, stated.replaces())?
+        };
         let mut message = PublishMessage::build().payload(payload);
         // The application's headers go on first: `headers` replaces the map, and the protocol
         // fields below are written into it.
         if let Some(headers) = headers {
             message = message.headers(headers);
         }
-        message = self.policy.apply(message);
-        if let Some(options) = options {
-            message = options.apply(message);
-        }
+        message = stated.apply(message);
 
         context
             .send_publish(subject, message)
@@ -638,22 +727,21 @@ impl JetStreamPublisher {
         if let Err(error) = bus.ensure_live(msg.name()) {
             return Err(refused(error, msg));
         }
-        if let Err(error) = headers_to_nats(msg.headers()) {
+        let stated = Stated {
+            policy: &self.policy,
+            options,
+        };
+        if let Err(error) = headers_to_nats(msg.headers(), stated.replaces()) {
             return Err(refused(error, msg));
         }
         let (subject, payload, headers) = msg.into_parts();
-        let mut stated = self.policy.apply(PublishMessage::build());
-        if let Some(options) = options {
-            stated = options.apply(stated);
-        }
-        let directives = stated.outbound_message("").headers;
         let stored = bus
             .publish(
                 subject,
                 payload.freeze(),
                 &headers,
                 None,
-                PublishMode::JetStream(directives.as_ref()),
+                PublishMode::JetStream(stated),
                 Origin::Connection,
             )
             .map_err(consumed)?
@@ -707,7 +795,24 @@ impl Publisher for JetStreamPublisher {
 
 #[cfg(test)]
 mod tests {
-    use super::{JetStreamOptions, OnStatus};
+    use super::{JetStreamOptions, JetStreamPublish, OnStatus, Stated};
+
+    #[test]
+    fn an_empty_stated_value_is_stated_under_its_name_in_any_case() {
+        let policy = JetStreamPublish::default().expect_stream("");
+        let options = JetStreamOptions {
+            expect_last_message_id: Some(String::new()),
+            ..JetStreamOptions::default()
+        };
+        let stated = Stated {
+            policy: &policy,
+            options: Some(&options),
+        };
+        let replaces = stated.replaces();
+        assert!(replaces("nats-expected-stream"));
+        assert!(replaces("NATS-EXPECTED-LAST-MSG-ID"));
+        assert!(!replaces("nats-msg-id"));
+    }
 
     #[test]
     fn options_compare_by_what_they_say_about_the_message() {

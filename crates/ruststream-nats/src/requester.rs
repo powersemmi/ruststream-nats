@@ -320,7 +320,7 @@ impl NatsRequester {
             Link::Nats(connection) => connection,
             #[cfg(feature = "testing")]
             Link::InProcess(bus) => {
-                headers_to_nats(msg.headers())?;
+                headers_to_nats(msg.headers(), |_| false)?;
                 let (subject, payload, headers) = msg.into_parts();
                 let feed = bus.open_request(subject, payload.freeze(), &headers)?;
                 return Ok((Inbox::InProcess(feed), subject.to_owned()));
@@ -329,7 +329,7 @@ impl NatsRequester {
         let client = client_for(connection, msg.name())?;
         // What waits for a response has no place for the message, so a refusal keeps its error.
         let (subject, payload, headers) =
-            nats_parts(msg).map_err(PublishMessageError::into_error)?;
+            nats_parts(msg, |_| false).map_err(PublishMessageError::into_error)?;
         let inbox = client.new_inbox();
         let responses = client
             .subscribe(inbox.clone())

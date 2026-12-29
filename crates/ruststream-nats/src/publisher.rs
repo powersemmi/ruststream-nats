@@ -243,7 +243,7 @@ impl Publisher for NatsPublisher {
             Ok(client) => client,
             Err(error) => return Err(refused(error, msg)),
         };
-        let (subject, payload, headers) = nats_parts(msg)?;
+        let (subject, payload, headers) = nats_parts(msg, |_| false)?;
         let result = match headers {
             Some(headers) => client.publish_with_headers(subject, headers, payload).await,
             None => client.publish(subject, payload).await,
@@ -262,7 +262,7 @@ fn publish_in_process<'msg>(
     if let Err(error) = bus.ensure_live(msg.name()) {
         return Err(refused(error, msg));
     }
-    if let Err(error) = headers_to_nats(msg.headers()) {
+    if let Err(error) = headers_to_nats(msg.headers(), |_| false) {
         return Err(refused(error, msg));
     }
     let (subject, payload, headers) = msg.into_parts();

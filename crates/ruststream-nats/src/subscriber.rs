@@ -110,10 +110,10 @@ impl Subscriber for CoreSubscriber {
 ///
 /// A handler over `&[T]` takes its deliveries in batches, and the mount site sets the largest
 /// batch with `batch(n)`. On `JetStream` one batch is one pull request for at most `n` messages,
-/// or several where the consumer's `max_batch` is below `n`,
-/// and [`pull_expires`](crate::JetStreamSubject::pull_expires) closes a short one early. Core NATS
-/// has no batch on the wire, so the client assembles one and closes a partial batch 10 ms after
-/// its first delivery.
+/// or several where the consumer's `max_batch` is below `n`; it takes what the consumer has, and
+/// [`pull_expires`](crate::JetStreamSubject::pull_expires) is how long an empty one waits. Core
+/// NATS has no batch on the wire, so the client assembles one and closes a partial batch 10 ms
+/// after its first delivery.
 ///
 /// # Examples
 ///
@@ -294,15 +294,19 @@ impl BatchSubscriber for NatsSubscriber {
     ///
     /// `size` is the registration's batch size, and each transport spends it in its own currency.
     /// `JetStream` batches on the wire: one batch is one pull `fetch` of up to `size` messages (or
-    /// several, none above the consumer's `max_batch`), each
-    /// waiting at most [`pull_expires`](crate::JetStreamSubject::pull_expires) before delivering a
-    /// partial batch (an empty fetch is retried, so a fill never hands over an empty batch). Core NATS has no wire-level batching, so its batches are assembled on the client
+    /// several, none above the consumer's `max_batch`). It takes what the consumer has and does not
+    /// wait to fill up. A fetch that finds nothing waits
+    /// [`pull_expires`](crate::JetStreamSubject::pull_expires) and is sent again, so a fill never
+    /// hands over an empty batch; several pulls are gathered for no longer than that from the
+    /// first. Core NATS has no wire-level batching, so its batches are assembled on the client
     /// by the framework's [`BufferedSubscriber`]: a batch closes at `size` deliveries or 10 ms
     /// after its first one, whichever comes first.
     ///
     /// # Errors
     ///
-    /// A fill returns [`NatsError::JetStream`] when a pull fails. A `pull_expires` named above the
+    /// A fill returns [`NatsError::JetStream`] when a pull fails. The next pull then waits 100 ms,
+    /// twice as long after each further failure up to 5 s, until a batch is delivered. A
+    /// `pull_expires` named above the
     /// consumer's `max_expires` is returned once, and the stream then ends.
     ///
     /// Drive a subscriber through either [`Subscriber::stream`] or `batches`, not both at once:
@@ -334,6 +338,7 @@ impl BatchSubscriber for NatsSubscriber {
                                 .expires(expires)
                                 .messages()
                         },
+                        expires,
                         size,
                         limits.max_batch,
                         limits.max_ack_pending,

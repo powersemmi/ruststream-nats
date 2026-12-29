@@ -126,7 +126,7 @@ The returned outcome settles every message of it.
 </Tabs>
 
 The mount site names the batch size: `batch(100)` asks the server for up to a hundred messages in one pull.
-[`pull_expires`](api:ruststream_nats::JetStreamSubject::pull_expires) on the descriptor says how long a pull waits for them, here one second, after which a smaller batch is handed over.
+[`pull_expires`](api:ruststream_nats::JetStreamSubject::pull_expires) on the descriptor says how long a pull with nothing to take waits, here one second; messages that are there are handed over at once, in a smaller batch.
 The default is five seconds.
 
 The reply of `fulfil` is published over Core NATS, the broker's default.

@@ -11,6 +11,7 @@ use async_nats::jetstream::consumer::pull::{Batch, BatchError};
 use futures::Stream;
 use pin_project_lite::pin_project;
 use ruststream::BatchStream;
+use tokio::time::{Instant, Sleep, sleep};
 use tracing::warn;
 
 #[cfg(feature = "testing")]
@@ -25,6 +26,11 @@ use super::jetstream_message;
 /// an empty pull when it expires, and the batch already holds messages. It matches the window a
 /// Core NATS batch is closed in.
 const TOP_UP_EXPIRES: Duration = Duration::from_millis(10);
+
+/// The pause before a pull that failed with nothing gathered is asked again: it doubles up to the
+/// longest one until a batch is handed over.
+const FIRST_PAUSE: Duration = Duration::from_millis(100);
+const LONGEST_PAUSE: Duration = Duration::from_secs(5);
 
 pin_project! {
     /// One of two batch streams, chosen when the subscription opens its batches.
@@ -81,6 +87,15 @@ pin_project! {
         max_request: usize,
         max_held: usize,
         due: usize,
+        // How long the first pull of a batch waits, and when that runs out for a batch that may
+        // take several.
+        expires: Duration,
+        deadline: Option<Instant>,
+        // The pause after a failed pull and its length. Both live here because the runtime polls
+        // for the next batch as soon as it has read an error, and dropping the stream ends them.
+        #[pin]
+        pause: Option<Sleep>,
+        backoff: Duration,
     }
 }
 
@@ -92,9 +107,10 @@ where
     /// Batches of at most `size`, pulled by calls of `fetch` with the messages to ask for and,
     /// for a pull that tops a batch up, the longest it may wait. `max_batch` is the consumer's
     /// limit on one request and `max_ack_pending` its limit on unacknowledged messages, where
-    /// zero or less means none.
+    /// zero or less means none. `expires` is how long a pull waits.
     pub(super) fn new(
         fetch: Fetch,
+        expires: Duration,
         size: NonZeroUsize,
         max_batch: i64,
         max_ack_pending: i64,
@@ -111,6 +127,10 @@ where
             max_request: within(max_batch),
             max_held: within(max_ack_pending),
             due: 0,
+            expires,
+            deadline: None,
+            pause: None,
+            backoff: Duration::ZERO,
         }
     }
 }
@@ -140,6 +160,7 @@ where
                     }
                     Some(Err(err)) if slot.is_empty() => {
                         *this.batch = None;
+                        hold_off(this.pause.as_mut(), this.backoff);
                         return Poll::Ready(Some(Err(NatsError::JetStream(err))));
                     }
                     Some(Err(err)) => warn!(
@@ -152,17 +173,32 @@ where
                         *this.batch = None;
                         continue;
                     }
-                    // A request served in full says nothing about what is left.
-                    None if *this.due == 0 && slot.len() < *this.max_held => {
+                    // A request served in full says nothing about what is left. A trickle serves
+                    // every one of them, so the first pull's wait bounds the gathering.
+                    None if *this.due == 0
+                        && slot.len() < *this.max_held
+                        && this
+                            .deadline
+                            .is_none_or(|deadline| Instant::now() < deadline) =>
+                    {
                         *this.batch = None;
                         continue;
                     }
                     None => {}
                 }
                 *this.batch = None;
+                *this.backoff = Duration::ZERO;
                 return Poll::Ready(Some(Ok(())));
             }
             let Some(fetching) = this.fetching.as_mut().as_pin_mut() else {
+                if let Some(pause) = this.pause.as_mut().as_pin_mut() {
+                    ready!(pause.poll(cx));
+                    this.pause.set(None);
+                }
+                if slot.is_empty() {
+                    *this.deadline = (*this.max_request < this.size.get())
+                        .then(|| Instant::now() + *this.expires);
+                }
                 *this.due = (this.size.get() - slot.len()).min(*this.max_request);
                 let at_most = (!slot.is_empty()).then_some(TOP_UP_EXPIRES);
                 this.fetching.set(Some((this.fetch)(*this.due, at_most)));
@@ -178,12 +214,22 @@ where
                         error = %err,
                         "jetstream fetch error mid-batch; delivering the partial batch",
                     );
+                    *this.backoff = Duration::ZERO;
                     return Poll::Ready(Some(Ok(())));
                 }
-                Err(err) => return Poll::Ready(Some(Err(NatsError::JetStream(Box::new(err))))),
+                Err(err) => {
+                    hold_off(this.pause.as_mut(), this.backoff);
+                    return Poll::Ready(Some(Err(NatsError::JetStream(Box::new(err)))));
+                }
             }
         }
     }
+}
+
+/// Starts the pause the next pull waits out, twice as long as the one before.
+fn hold_off(mut pause: Pin<&mut Option<Sleep>>, backoff: &mut Duration) {
+    *backoff = (*backoff * 2).clamp(FIRST_PAUSE, LONGEST_PAUSE);
+    pause.set(Some(sleep(*backoff)));
 }
 
 /// Batches no pull may be sent for: the reason comes out of the first fill, and the stream ends.

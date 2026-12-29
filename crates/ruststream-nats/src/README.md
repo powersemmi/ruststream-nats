@@ -84,7 +84,7 @@ item's own documentation keeps the detail.
 - [max_ack_pending][c-max-ack-pending]: [`JetStreamSubject::max_ack_pending`], the cap on
   unacknowledged deliveries.
 - [Batches][c-batches]: a slice handler over [`NatsSubscriber`] batches, sized at the mount site
-  and timed by [`JetStreamSubject::pull_expires`].
+  with [`JetStreamSubject::pull_expires`] as the wait of an empty one.
 - [Keys][c-keys]: [`PARTITION_KEY_HEADER`] keys the lanes of `workers(n, by_key)`.
 
 ## Settlement

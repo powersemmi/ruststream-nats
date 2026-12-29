@@ -239,7 +239,13 @@ async fn keep(
         return Ok(());
     };
 
-    let mut changed = false;
+    // A consumer may have a name and not be durable. The server discards such a one once it was
+    // idle for its threshold, and the position the service asks to keep goes with it.
+    let mut changed = current.durable_name.is_none();
+    if changed {
+        fields.insert("durable_name".to_owned(), name.into());
+        fields.remove("inactive_threshold");
+    }
     let filters = if current.filter_subjects.is_empty() {
         vec![current.filter_subject]
     } else {

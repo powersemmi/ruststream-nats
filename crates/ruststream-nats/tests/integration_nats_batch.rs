@@ -327,6 +327,30 @@ async fn a_batch_holding_max_ack_pending_asks_for_no_more() {
     fx.teardown().await;
 }
 
+// The server keeps a pull it cannot serve in full until the pull expires, so a batch above
+// `max_ack_pending` asks for no more than the consumer may hand out. The default expiry is longer
+// than the wait for the batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_above_max_ack_pending_does_not_wait_for_the_pull_to_expire() {
+    let Some(fx) = JetStreamFixture::open("batch", "maxpending").await else {
+        return;
+    };
+    operators_limits(
+        &fx,
+        pull::Config {
+            max_ack_pending: 10,
+            ..Default::default()
+        },
+    )
+    .await;
+    for i in 0..30 {
+        fx.publish(LEAF, &[i]).await;
+    }
+
+    assert_eq!(first_batch(&fx, limited(&fx), nonzero!(25)).await, 10);
+    fx.teardown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_default_pull_expiry_is_cut_to_the_consumers_max_expires() {
     let Some(fx) = JetStreamFixture::open("batch", "expires").await else {

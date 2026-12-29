@@ -17,7 +17,8 @@ The fetch takes what the consumer has, up to `n`, and does not wait to fill the 
 A fetch that finds nothing waits for a message for [`pull_expires`](api:ruststream_nats::JetStreamSubject::pull_expires), 5 seconds by default, and is then sent again.
 `pull_expires` takes a [`NonZeroDuration`](api:ruststream_nats::NonZeroDuration), because a fetch that expires at once would spin.
 A consumer's `max_batch` below `n` makes one batch out of several pulls: it is handed over at `n`, when nothing is left, or once `pull_expires` has passed since the first pull.
-Its `max_expires` shortens the default wait.
+A batch never holds more than the consumer's [`max_ack_pending`](./max-ack-pending.md), even where `n` is larger.
+The consumer's `max_expires` shortens the default wait.
 A `pull_expires` named above `max_expires` fails the first batch read and ends the subscription.
 Any other pull the server or the client refuses is logged and asked again after a pause: 100 ms, doubled with each further refusal up to 5 seconds, until a batch arrives.
 Core NATS has no batch on the wire, so the client collects up to `n` deliveries and closes a short batch 10 ms after its first one.

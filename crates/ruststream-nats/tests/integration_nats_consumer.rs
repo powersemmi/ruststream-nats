@@ -793,10 +793,15 @@ async fn a_durable_name_the_server_refuses_is_reported_in_its_words() {
 
 /// The stand's account that may not read a consumer, so a start that asks for one gets no answer.
 async fn without_the_right_to_read(url: &str) -> ConnectedNatsBroker {
+    as_user(url, "no-consumer-info").await
+}
+
+/// The stand's account `user`, whose password is its name.
+async fn as_user(url: &str, user: &str) -> ConnectedNatsBroker {
     NatsBroker::new(url)
         .with_options(ConnectOptions::with_user_and_password(
-            "no-consumer-info".to_owned(),
-            "no-consumer-info".to_owned(),
+            user.to_owned(),
+            user.to_owned(),
         ))
         .connect()
         .await
@@ -918,5 +923,166 @@ async fn a_consumer_under_a_stream_limit_below_the_default_is_kept() {
         .await
         .config;
     assert_eq!(kept.max_ack_pending, 50);
+    fx.teardown().await;
+}
+
+/// Asserts that a failed start says which consumer of which stream it was about.
+fn assert_names(refused: &NatsError, stream: &str, consumer: &str) {
+    let message = refused.to_string();
+    for part in [stream, consumer] {
+        assert!(message.contains(part), "no {part} in {message}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_the_server_refuses_names_the_consumer_and_the_stream() {
+    let Some(fx) = JetStreamFixture::open("consumer", "refused").await else {
+        return;
+    };
+    operators_consumer(
+        &fx,
+        pull::Config {
+            durable_name: Some("it-refused".to_owned()),
+            filter_subject: fx.subject("refused"),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // The server does not move the deliver policy of a consumer.
+    let refused = fx
+        .connected
+        .subscribe_with(
+            fx.consumer("refused")
+                .durable("it-refused")
+                .deliver_policy(DeliverPolicy::New),
+        )
+        .await
+        .expect_err("the server moved a deliver policy");
+
+    assert_names(&refused, &fx.stream, "it-refused");
+    assert!(refused.to_string().contains("10012"), "{refused}");
+    fx.teardown().await;
+}
+
+// The stream may have been given a limit the crate's defaults exceed, with no consumer yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_consumer_the_stream_refuses_is_named_with_it() {
+    let Some(fx) = JetStreamFixture::open("consumer", "over").await else {
+        return;
+    };
+    let jetstream = fx.connected.jetstream();
+    let mut stream = jetstream
+        .get_stream(&fx.stream)
+        .await
+        .expect("get_stream failed");
+    let mut config = stream.info().await.expect("stream info").config.clone();
+    config.consumer_limits = Some(ConsumerLimits {
+        max_ack_pending: 100,
+        ..Default::default()
+    });
+    jetstream
+        .update_stream(config)
+        .await
+        .expect("the stream limit was refused");
+
+    let durable = fx
+        .connected
+        .subscribe_with(fx.consumer("over").durable("it-over"))
+        .await
+        .expect_err("the limit was not held");
+    assert_names(&durable, &fx.stream, "it-over");
+
+    let ephemeral = fx
+        .connected
+        .subscribe_with(fx.consumer("over"))
+        .await
+        .expect_err("the limit was not held");
+    assert_names(&ephemeral, &fx.stream, "consumer");
+    fx.teardown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_that_may_not_create_consumers_is_told_which_right_it_takes() {
+    let Some(fx) = JetStreamFixture::open("consumer", "nocreate").await else {
+        return;
+    };
+    let Some((url, _)) = connect_or_skip().await else {
+        return;
+    };
+    let denied = as_user(&url, "no-consumer-create").await;
+
+    let refused = denied
+        .subscribe_with(fx.consumer("nocreate").durable("it-denied"))
+        .await
+        .expect_err("a consumer was created without the right");
+
+    assert_names(&refused, &fx.stream, "it-denied");
+    let right = format!(
+        "$JS.API.CONSUMER.CREATE.{}.it-denied.{}",
+        fx.stream,
+        fx.subject("nocreate")
+    );
+    assert!(refused.to_string().contains(&right), "{refused}");
+    fx.teardown().await;
+}
+
+// With a `backoff` the server takes the ack wait from its first step whatever is written, so a
+// named one that differs is reported and not written again at every start.
+#[tokio::test]
+async fn a_named_ack_wait_is_not_written_over_the_consumers_backoff() {
+    let Some(fx) = JetStreamFixture::open("consumer", "backoff").await else {
+        return;
+    };
+    operators_consumer(
+        &fx,
+        pull::Config {
+            durable_name: Some("it-backoff".to_owned()),
+            filter_subject: fx.subject("backoff"),
+            max_deliver: 5,
+            backoff: vec![Duration::from_secs(2), Duration::from_secs(4)],
+            ..Default::default()
+        },
+    )
+    .await;
+    let log = Log::default();
+    let sink = log.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish(),
+    );
+    let warnings = || {
+        let logged = String::from_utf8(log.0.lock().expect("log lock").clone()).expect("utf-8");
+        logged
+            .lines()
+            .filter(|line| line.contains("WARN"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let mut requests = writes_to(&fx).await;
+    let start = |seconds| {
+        fx.connected.subscribe_with(
+            fx.consumer("backoff")
+                .durable("it-backoff")
+                .ack_wait(NonZeroDuration::from_secs(seconds)),
+        )
+    };
+
+    drop(start(nonzero!(2)).await.expect("the start failed"));
+    assert_eq!(warnings(), Vec::<String>::new(), "nothing is overridden");
+
+    drop(start(nonzero!(30)).await.expect("the start failed"));
+    assert_eq!(changes_among(&mut requests), 0, "the ack wait was written");
+    let logged = warnings();
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    for part in ["it-backoff", "backoff", "30s", "2s"] {
+        assert!(logged[0].contains(part), "no {part} in {}", logged[0]);
+    }
+    let config = consumer_info(&fx.connected, &fx.stream, "it-backoff")
+        .await
+        .config;
+    assert_eq!(config.ack_wait, Duration::from_secs(2));
     fx.teardown().await;
 }

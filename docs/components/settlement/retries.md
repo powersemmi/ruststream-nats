@@ -18,6 +18,9 @@ A Core subject delivers each message once, so the framework counts the copies it
 Under a cap every retry on a Core subject travels as such a copy, an immediate one too.
 The delivery that reaches the cap goes to the [dead-letter subject](./dead-letters.md), or is terminated when the mount site names none.
 The cap is the framework's own: the consumer the crate creates leaves `max_deliver` at the server's default, unlimited, so the server delivers a retried message again until the cap ends it.
+A consumer made apart from the service keeps its own `max_deliver`.
+Where that is below `max_attempts(n)`, the server stops first: the message is neither retried nor sent to the dead letter.
+Set `max_deliver` to `n` or more, or leave it unlimited.
 
 ## Example
 

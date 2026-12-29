@@ -73,4 +73,6 @@ Core 投递无需结算。`ack`、`retry` 和 `drop` 报告 `AckError::Unsupport
 
 到达上限时，投递按到达时的样子发往[死信 subject](../components/settlement/dead-letters.md)，载荷和消息头都不变。没有声明死信 subject 时，JetStream 投递以 `+TERM` 终止，Core 投递则就此放过。
 
-本 crate 不向服务器声明任何东西：`max_deliver` 保持未设置，因为 JetStream 没有地方可以发送投递次数耗尽的消息。运行时的路径覆盖两种模型。
+本 crate 创建的消费者不设置 `max_deliver`，因为 JetStream 没有地方可以发送投递次数耗尽的消息。运行时的路径覆盖两种模型。
+
+在服务之外创建的消费者保留自己的 `max_deliver`。如果它小于 `max_attempts`，服务器会先停止投递：这条消息既不会重试，也不会进入死信。请把 `max_deliver` 设为不小于 `max_attempts`，或保持不限。

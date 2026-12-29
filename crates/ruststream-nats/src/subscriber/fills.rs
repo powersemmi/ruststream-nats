@@ -199,7 +199,9 @@ where
                     *this.deadline = (*this.max_request < this.size.get())
                         .then(|| Instant::now() + *this.expires);
                 }
-                *this.due = (this.size.get() - slot.len()).min(*this.max_request);
+                // The server holds a request it cannot serve in full until it expires, so one asks
+                // for no more than the consumer may leave unacknowledged.
+                *this.due = (*this.max_held - slot.len()).min(*this.max_request);
                 let at_most = (!slot.is_empty()).then_some(TOP_UP_EXPIRES);
                 this.fetching.set(Some((this.fetch)(*this.due, at_most)));
                 continue;

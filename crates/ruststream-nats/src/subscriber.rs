@@ -17,10 +17,12 @@ use std::num::NonZeroUsize;
 use std::{pin::Pin, time::Duration};
 use tracing::warn;
 
+use self::ask::{ASK_FOR, Question, ask};
 #[cfg(feature = "testing")]
 use self::fills::InProcessPulls;
 use self::fills::{Pulls, Refused, Sides};
 
+mod ask;
 mod fills;
 mod pull;
 
@@ -61,6 +63,8 @@ struct JetStreamKind {
     stream_name: String,
     /// As the descriptor named it; a batch stream measures it against the consumer's limit.
     pull_expires: Option<Duration>,
+    /// Cleared once the server did not answer about the consumer.
+    may_ask: bool,
 }
 
 /// The plain Core NATS subscription: one delivery per stream item, which is what
@@ -244,6 +248,7 @@ impl NatsSubscriber {
                 jetstream,
                 stream_name,
                 pull_expires,
+                may_ask: true,
             })),
         }
     }
@@ -310,7 +315,11 @@ impl BatchSubscriber for NatsSubscriber {
     /// batch. No pull stays open past its batch. An empty batch waits
     /// [`pull_expires`](crate::JetStreamSubject::pull_expires) for a message and asks again, so a
     /// fill never hands over an empty batch; a wait the server ends sooner, because the pulls
-    /// already waiting would take all that is pending, is sent again after 100 ms. A batch that
+    /// already waiting would take all that is pending, is sent again after 100 ms. A subscription
+    /// that finds nothing while it does not know the queue to be empty waits for one message, and
+    /// may ask the server about its consumer beside that wait, at most once in `pull_expires`: the
+    /// question takes the right to publish to `$JS.API.CONSUMER.INFO.<stream>.<consumer>`, and one
+    /// that goes unanswered is logged and not repeated. A batch that
     /// waited on an empty queue asks for all it may hold, so where a burst then reaches
     /// `max_ack_pending`, it is handed over when `pull_expires` runs out. Where the server does
     /// not say that a pull is over, the batch ends once nothing has come for 5 seconds past the
@@ -346,9 +355,8 @@ impl BatchSubscriber for NatsSubscriber {
             SubscriberKind::JetStream(js) => {
                 let consumer = &js.consumer;
                 let client = &js.client;
+                let may_ask = &mut js.may_ask;
                 let jetstream = js.jetstream.clone();
-                let info = consumer.cached_info();
-                let limits = &info.config;
                 let pulls = match consumer::pull_expires(consumer, js.pull_expires) {
                     Ok(expires) => Sides::left(Pulls::new(
                         move |max, at_most: Option<Duration>| {
@@ -358,9 +366,8 @@ impl BatchSubscriber for NatsSubscriber {
                         jetstream,
                         expires,
                         size,
-                        limits.max_batch,
-                        limits.max_ack_pending,
-                        info.num_pending == 0,
+                        consumer.cached_info(),
+                        Question::new(move || ask(consumer, ASK_FOR.min(expires)), may_ask),
                     )),
                     // Every pull would be refused the same way, so the subscription ends.
                     Err(err) => Sides::right(Refused::new(err)),

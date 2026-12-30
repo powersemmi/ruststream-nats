@@ -74,8 +74,12 @@ where
 }
 
 pin_project! {
-    /// `JetStream` batches: one batch is one pull request for at most `size` messages, or several
-    /// where the consumer's `max_batch` is below `size`.
+    /// `JetStream` batches of at most `size` messages, gathered from pull requests.
+    ///
+    /// A batch asks for what is there, and again while that brings messages and the queue is not
+    /// known to have run out. A request that brings nothing ends it. An empty batch waits for the
+    /// whole of itself when the queue is known to be empty, and for one message otherwise: the
+    /// messages are there and something, such as `max_ack_pending`, keeps them back.
     ///
     /// The pull request in flight is held in place, and the messages it returns go straight into
     /// the lent slot, so a partial batch survives a dropped poll.
@@ -93,6 +97,9 @@ pin_project! {
         max_request: usize,
         max_held: usize,
         due: usize,
+        // What the batch held when the request in flight was sent.
+        before: usize,
+        opening: Opening,
         // How long the first pull of a batch waits, and when that runs out.
         expires: Duration,
         deadline: Option<Instant>,
@@ -112,7 +119,8 @@ where
     /// Batches of at most `size`, pulled by calls of `fetch` with the messages to ask for and,
     /// for a pull that tops a batch up, the longest it may wait. `max_batch` is the consumer's
     /// limit on one request and `max_ack_pending` its limit on unacknowledged messages, where
-    /// zero or less means none. `expires` is how long a pull waits.
+    /// zero or less means none. `expires` is how long a pull waits, and `drained` whether the
+    /// consumer had nothing left to deliver when the subscription was opened.
     pub(super) fn new(
         fetch: Fetch,
         jetstream: JetStream,
@@ -120,6 +128,7 @@ where
         size: NonZeroUsize,
         max_batch: i64,
         max_ack_pending: i64,
+        drained: bool,
     ) -> Self {
         let within = |limit| match usize::try_from(limit) {
             Ok(limit) if limit > 0 => limit.min(size.get()),
@@ -134,6 +143,8 @@ where
             max_request: within(max_batch),
             max_held: within(max_ack_pending),
             due: 0,
+            before: 0,
+            opening: Opening::knowing(drained),
             expires,
             deadline: None,
             pause: None,
@@ -157,7 +168,8 @@ where
         let mut this = self.project();
         loop {
             if let Some(batch) = this.batch.as_mut().as_pin_mut() {
-                match ready!(batch.poll_next(cx)) {
+                let mut batch = batch;
+                match ready!(batch.as_mut().poll_next(cx)) {
                     Some(Ok(message)) => {
                         slot.push(jetstream_message(Delivery {
                             message,
@@ -178,34 +190,43 @@ where
                         error = %err,
                         "jetstream fetch error mid-batch; delivering the partial batch",
                     ),
-                    // An empty fetch means `expires` elapsed with nothing pending. Before that, the
-                    // server ends it at once where the pulls already waiting would take all that is
-                    // pending, and it would end the next one the same way.
                     None if slot.is_empty() => {
                         this.batch.set(None);
-                        if this
-                            .deadline
-                            .is_some_and(|deadline| Instant::now() < deadline)
-                        {
-                            this.pause.set(Some(sleep(FIRST_PAUSE)));
+                        match *this.opening {
+                            Opening::Look => *this.opening = Opening::WaitForOne,
+                            // A wait ends before `expires` where the pulls already waiting would
+                            // take all that is pending, and the next one would end the same way.
+                            Opening::WaitForBatch | Opening::WaitForOne => {
+                                if this
+                                    .deadline
+                                    .is_some_and(|deadline| Instant::now() < deadline)
+                                {
+                                    this.pause.set(Some(sleep(FIRST_PAUSE)));
+                                }
+                            }
                         }
-                        continue;
-                    }
-                    // A request served in full says nothing about what is left. A trickle serves
-                    // every one of them, so the first pull's wait bounds the gathering.
-                    None if *this.due == 0
-                        && slot.len() < *this.max_held
-                        && this
-                            .deadline
-                            .is_none_or(|deadline| Instant::now() < deadline) =>
-                    {
-                        this.batch.set(None);
                         continue;
                     }
                     None => {}
                 }
+                // The server closes a pull the queue ran out on, but not one served in full:
+                // there the last message says what is left.
+                let empty = batch.ran_out() || drained(slot);
                 this.batch.set(None);
+                // The request brought something, more may be there and the batch is short: ask
+                // for the rest.
+                if !empty
+                    && slot.len() > *this.before
+                    && slot.len() < *this.max_held
+                    && slot.len() < this.size.get()
+                    && this
+                        .deadline
+                        .is_none_or(|deadline| Instant::now() < deadline)
+                {
+                    continue;
+                }
                 *this.backoff = Duration::ZERO;
+                *this.opening = Opening::knowing(empty);
                 return Poll::Ready(Some(Ok(())));
             }
             let Some(fetching) = this.fetching.as_mut().as_pin_mut() else {
@@ -219,7 +240,15 @@ where
                 // The server holds a request it cannot serve in full until it expires, so one asks
                 // for no more than the consumer may leave unacknowledged.
                 *this.due = (*this.max_held - slot.len()).min(*this.max_request);
-                let at_most = (!slot.is_empty()).then_some(TOP_UP_EXPIRES);
+                let mut at_most = Some(TOP_UP_EXPIRES);
+                if slot.is_empty() {
+                    match *this.opening {
+                        Opening::Look => {}
+                        Opening::WaitForBatch => at_most = None,
+                        Opening::WaitForOne => (*this.due, at_most) = (1, None),
+                    }
+                }
+                *this.before = slot.len();
                 this.fetching.set(Some((this.fetch)(*this.due, at_most)));
                 continue;
             };
@@ -234,6 +263,7 @@ where
                         "jetstream fetch error mid-batch; delivering the partial batch",
                     );
                     *this.backoff = Duration::ZERO;
+                    *this.opening = Opening::knowing(drained(slot));
                     return Poll::Ready(Some(Ok(())));
                 }
                 Err(err) => {
@@ -243,6 +273,38 @@ where
             }
         }
     }
+}
+
+/// The request an empty batch starts with.
+#[derive(Clone, Copy)]
+enum Opening {
+    /// Ask for what is there, without waiting for more.
+    Look,
+    /// The queue is empty: wait for the whole batch.
+    WaitForBatch,
+    /// A look brought nothing: wait for one message.
+    WaitForOne,
+}
+
+impl Opening {
+    /// What the next empty batch starts with, `empty` being whether the queue is known to be.
+    const fn knowing(empty: bool) -> Self {
+        if empty {
+            Self::WaitForBatch
+        } else {
+            Self::Look
+        }
+    }
+}
+
+/// Whether the last message of a batch says nothing is left for the consumer. A redelivered one
+/// says nothing about the others that wait to be redelivered.
+fn drained(slot: &[NatsMessage]) -> bool {
+    let Some(NatsMessage::JetStream(last)) = slot.last() else {
+        return false;
+    };
+    last.metadata()
+        .is_some_and(|info| info.delivered == 1 && info.pending == 0)
 }
 
 /// Starts the pause the next pull waits out, twice as long as the one before.

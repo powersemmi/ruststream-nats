@@ -210,9 +210,14 @@ async fn a_batch_under_the_limit_holds_no_message_twice() {
     fx.teardown().await;
 }
 
-/// Reads all of one subscription's batches into `share` until the burst's 12 messages are in.
-async fn take<S>(batches: &mut S, share: &AtomicUsize, total: &AtomicUsize, all: &Notify)
-where
+/// Reads all of one subscription's batches into `share` until `goal` messages are in.
+async fn take<S>(
+    batches: &mut S,
+    share: &AtomicUsize,
+    total: &AtomicUsize,
+    goal: &AtomicUsize,
+    all: &Notify,
+) where
     S: Stream<Item = Result<Vec<NatsMessage>, NatsError>> + Unpin,
 {
     loop {
@@ -220,7 +225,7 @@ where
         share.fetch_add(batch.len(), Ordering::SeqCst);
         let read = total.fetch_add(batch.len(), Ordering::SeqCst) + batch.len();
         ack_all(batch).await;
-        if read == 12 {
+        if read == goal.load(Ordering::SeqCst) {
             all.notify_one();
         }
     }
@@ -275,6 +280,7 @@ async fn a_burst_on_an_empty_queue_is_shared_by_the_subscriptions_that_wait() {
         let (mut one, mut two, mut three) = (Lent::new(one), Lent::new(two), Lent::new(three));
         let shares: [AtomicUsize; 3] = Default::default();
         let total = AtomicUsize::new(0);
+        let goal = AtomicUsize::new(12);
         let all = Notify::new();
         let bursts = async {
             for burst in ["first", "second", "one-by-one"] {
@@ -296,9 +302,9 @@ async fn a_burst_on_an_empty_queue_is_shared_by_the_subscriptions_that_wait() {
         };
         tokio::select! {
             () = bursts => {}
-            () = take(&mut one, &shares[0], &total, &all) => {}
-            () = take(&mut two, &shares[1], &total, &all) => {}
-            () = take(&mut three, &shares[2], &total, &all) => {}
+            () = take(&mut one, &shares[0], &total, &goal, &all) => {}
+            () = take(&mut two, &shares[1], &total, &goal, &all) => {}
+            () = take(&mut three, &shares[2], &total, &goal, &all) => {}
         }
     }
     fx.teardown().await;
@@ -393,6 +399,107 @@ async fn redeliveries_that_wait_come_in_one_batch() {
         let again = next_batch(&mut batches, SOON).await;
         assert_eq!(again.len(), 20);
         ack_all(again).await;
+    }
+    fx.teardown().await;
+}
+
+// After a drain two of three subscriptions found nothing to take and wait for one message, though
+// the queue is empty. They ask the server, so the next burst is dealt to all three again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_burst_after_a_drained_backlog_is_shared() {
+    let Some(fx) = JetStreamFixture::open("batch", "drained").await else {
+        return;
+    };
+    operators_limits(&fx, pull::Config::default()).await;
+    // Stored before the subscriptions open, as for a service that starts on a backlog.
+    for i in 0..1000u32 {
+        fx.publish(LEAF, &i.to_le_bytes()).await;
+    }
+    let mut consumers = Vec::new();
+    for _ in 0..3 {
+        let consumer = fx
+            .connected
+            .subscribe_with(limited(&fx))
+            .await
+            .expect("the start failed");
+        consumers.push(consumer);
+    }
+    let [one, two, three] = consumers.as_mut_slice() else {
+        unreachable!("three subscriptions were opened");
+    };
+    {
+        let one = pin!(one.batches(nonzero!(25)));
+        let two = pin!(two.batches(nonzero!(25)));
+        let three = pin!(three.batches(nonzero!(25)));
+        let (mut one, mut two, mut three) = (Lent::new(one), Lent::new(two), Lent::new(three));
+        let shares: [AtomicUsize; 3] = Default::default();
+        let total = AtomicUsize::new(0);
+        let goal = AtomicUsize::new(1000);
+        let all = Notify::new();
+        let bursts = async {
+            all.notified().await;
+            for burst in ["first", "second"] {
+                sleep(SOON).await;
+                for share in &shares {
+                    share.store(0, Ordering::SeqCst);
+                }
+                total.store(0, Ordering::SeqCst);
+                goal.store(12, Ordering::SeqCst);
+                burst_in_one_go(&fx).await;
+                all.notified().await;
+                let got: Vec<_> = shares.iter().map(|n| n.load(Ordering::SeqCst)).collect();
+                assert!(
+                    got.iter().all(|&n| n >= 2),
+                    "the {burst} burst was shared as {got:?}"
+                );
+            }
+        };
+        tokio::select! {
+            () = bursts => {}
+            () = take(&mut one, &shares[0], &total, &goal, &all) => {}
+            () = take(&mut two, &shares[1], &total, &goal, &all) => {}
+            () = take(&mut three, &shares[2], &total, &goal, &all) => {}
+        }
+    }
+    fx.teardown().await;
+}
+
+// At a limit others hold, a subscription asks about its consumer at most once in `pull_expires`,
+// and a message that is freed still comes at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wait_at_the_limit_asks_about_the_consumer_once_in_pull_expires() {
+    let Some(fx) = JetStreamFixture::open("batch", "asking").await else {
+        return;
+    };
+    stored_under_a_limit(&fx, Duration::from_secs(30)).await;
+    let held = held_by_another(&fx, 10).await;
+    let descriptor = limited(&fx).pull_expires(NonZeroDuration::from_secs(nonzero!(2)));
+    let mut consumer = fx
+        .connected
+        .subscribe_with(descriptor)
+        .await
+        .expect("the start failed");
+    let client = fx.connected.jetstream().client().clone();
+    let mut questions = client
+        .subscribe(format!("$JS.API.CONSUMER.INFO.{}.it-limits", fx.stream))
+        .await
+        .expect("subscribing to the questions failed");
+    client.flush().await.expect("flush failed");
+    {
+        let batches = pin!(consumer.batches(nonzero!(25)));
+        let mut batches = Lent::new(batches);
+        let held_up = timeout(Duration::from_secs(7), batches.next()).await;
+        assert!(held_up.is_err(), "a batch beyond the limit");
+        let asked = count(&mut questions);
+        assert!(
+            (2..=4).contains(&asked),
+            "{asked} questions in 3.5 idle waits"
+        );
+
+        held[0].ack().await.expect("ack failed");
+        let batch = next_batch(&mut batches, SOON).await;
+        assert_eq!(batch.len(), 1);
+        ack_all(batch).await;
     }
     fx.teardown().await;
 }

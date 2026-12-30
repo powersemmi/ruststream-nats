@@ -70,7 +70,7 @@ pub(super) async fn open(
 }
 
 impl<Answers> Pull<Answers> {
-    fn new(answers: Answers, batch: usize, expires: Duration) -> Self {
+    pub(super) fn new(answers: Answers, batch: usize, expires: Duration) -> Self {
         Self {
             answers,
             asked: batch,

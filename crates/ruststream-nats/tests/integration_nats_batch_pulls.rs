@@ -1,26 +1,26 @@
 //! How long a `JetStream` batch waits for the server, against a real NATS server: at the
-//! consumer's `max_ack_pending`, on an idle queue and on a redelivery, and whom the server gives a
-//! burst to.
+//! consumer's `max_ack_pending`, on an idle queue and on a redelivery, and what each subscription
+//! asks for once the queue is empty.
 //!
 //! Skipped unless `NATS_TEST_URL` is set (see `integration_nats.rs` for how to run). The bounds
 //! are fractions of `pull_expires`, so a distant server does not decide a test.
 
 use std::collections::BTreeSet;
 use std::pin::pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use async_nats::Subscriber;
 use async_nats::jetstream::AckKind;
 use async_nats::jetstream::consumer::{PullConsumer, pull};
+use async_nats::{ConnectOptions, Subscriber};
 use futures::{FutureExt, Stream, StreamExt};
 use ruststream::{BatchSubscriber, IncomingMessage, Settle};
 use ruststream_nats::prelude::*;
-use ruststream_nats::{NatsError, NatsMessage, NonZeroDuration};
-use tokio::sync::Notify;
+use ruststream_nats::{ConnectedNatsBroker, NatsError, NatsMessage, NonZeroDuration};
+use serde_json::Value;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
-use crate::fixtures::JetStreamFixture;
+use crate::fixtures::{JetStreamFixture, connect_or_skip};
 use crate::integration_nats_batch::{limited, operators_limits};
 use crate::lent::Lent;
 
@@ -210,106 +210,6 @@ async fn a_batch_under_the_limit_holds_no_message_twice() {
     fx.teardown().await;
 }
 
-/// Reads all of one subscription's batches into `share` until `goal` messages are in.
-async fn take<S>(
-    batches: &mut S,
-    share: &AtomicUsize,
-    total: &AtomicUsize,
-    goal: &AtomicUsize,
-    all: &Notify,
-) where
-    S: Stream<Item = Result<Vec<NatsMessage>, NatsError>> + Unpin,
-{
-    loop {
-        let batch = next_batch(batches, SOON * 3).await;
-        share.fetch_add(batch.len(), Ordering::SeqCst);
-        let read = total.fetch_add(batch.len(), Ordering::SeqCst) + batch.len();
-        ack_all(batch).await;
-        if read == goal.load(Ordering::SeqCst) {
-            all.notify_one();
-        }
-    }
-}
-
-/// Publishes 12 messages back to back, without waiting for the stream to store any.
-///
-/// The server delivers them as it stores them, and the waiting pulls take turns. A pause of the
-/// consumer would not do: messages that are all stored when the server serves the waiting pulls
-/// can all go to one of them.
-async fn burst_in_one_go(fx: &JetStreamFixture) {
-    let client = fx.connected.jetstream().client().clone();
-    for i in 0..12u8 {
-        client
-            .publish(fx.subject(LEAF), vec![i].into())
-            .await
-            .expect("publish failed");
-    }
-}
-
-/// Publishes 12 messages one after another, each once the stream has stored the one before.
-async fn burst_one_by_one(fx: &JetStreamFixture) {
-    for i in 0..12u8 {
-        fx.publish(LEAF, &[i]).await;
-    }
-}
-
-// The server deals a burst to the pulls that wait for it, so every subscription that waits gets a
-// part of it, of the next one as of the first.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_burst_on_an_empty_queue_is_shared_by_the_subscriptions_that_wait() {
-    let Some(fx) = JetStreamFixture::open("batch", "burst").await else {
-        return;
-    };
-    operators_limits(&fx, pull::Config::default()).await;
-    let mut consumers = Vec::new();
-    for _ in 0..3 {
-        let consumer = fx
-            .connected
-            .subscribe_with(limited(&fx))
-            .await
-            .expect("the start failed");
-        consumers.push(consumer);
-    }
-    let [one, two, three] = consumers.as_mut_slice() else {
-        unreachable!("three subscriptions were opened");
-    };
-    {
-        let one = pin!(one.batches(nonzero!(25)));
-        let two = pin!(two.batches(nonzero!(25)));
-        let three = pin!(three.batches(nonzero!(25)));
-        let (mut one, mut two, mut three) = (Lent::new(one), Lent::new(two), Lent::new(three));
-        let shares: [AtomicUsize; 3] = Default::default();
-        let total = AtomicUsize::new(0);
-        let goal = AtomicUsize::new(12);
-        let all = Notify::new();
-        let bursts = async {
-            for burst in ["first", "second", "one-by-one"] {
-                // All three wait by now.
-                sleep(Duration::from_millis(500)).await;
-                if burst == "one-by-one" {
-                    burst_one_by_one(&fx).await;
-                } else {
-                    burst_in_one_go(&fx).await;
-                }
-                all.notified().await;
-                let got: Vec<_> = shares.iter().map(|n| n.swap(0, Ordering::SeqCst)).collect();
-                total.store(0, Ordering::SeqCst);
-                assert!(
-                    got.iter().all(|&n| (2..=6).contains(&n)),
-                    "the {burst} burst was shared as {got:?}"
-                );
-            }
-        };
-        tokio::select! {
-            () = bursts => {}
-            () = take(&mut one, &shares[0], &total, &goal, &all) => {}
-            () = take(&mut two, &shares[1], &total, &goal, &all) => {}
-            () = take(&mut three, &shares[2], &total, &goal, &all) => {}
-        }
-    }
-    fx.teardown().await;
-}
-
 // An idle queue is waited on with one request at a time, and a message that leaves nothing
 // behind it ends the batch without a further one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -403,10 +303,104 @@ async fn redeliveries_that_wait_come_in_one_batch() {
     fx.teardown().await;
 }
 
-// After a drain two of three subscriptions found nothing to take and wait for one message, though
-// the queue is empty. They ask the server, so the next burst is dealt to all three again.
+/// Reads one subscription's batches for as long as it is polled, and reports each payload.
+async fn take<S>(batches: &mut S, read: &UnboundedSender<Vec<u8>>)
+where
+    S: Stream<Item = Result<Vec<NatsMessage>, NatsError>> + Unpin,
+{
+    loop {
+        let batch = batches
+            .next()
+            .await
+            .expect("stream ended")
+            .expect("batch error");
+        for message in &batch {
+            read.send(message.payload().to_vec())
+                .expect("the test stopped reading");
+        }
+        ack_all(batch).await;
+    }
+}
+
+/// Publishes 12 messages back to back, without waiting for the stream to store any.
+async fn burst_in_one_go(fx: &JetStreamFixture) {
+    let client = fx.connected.jetstream().client().clone();
+    for i in 0..12u8 {
+        client
+            .publish(fx.subject(LEAF), vec![i].into())
+            .await
+            .expect("publish failed");
+    }
+}
+
+/// The inbox of each replica's connection: it names the replica in its pull requests.
+const INBOXES: [&str; 3] = ["_INBOX.replica-a", "_INBOX.replica-b", "_INBOX.replica-c"];
+
+/// A connection of its own, as each replica of a service has.
+async fn replica(url: &str, inbox: &str) -> ConnectedNatsBroker {
+    NatsBroker::new(url)
+        .with_options(ConnectOptions::new().custom_inbox_prefix(inbox))
+        .connect()
+        .await
+        .expect("a replica could not connect")
+}
+
+/// Waits until the last pull request of every replica asks for a whole batch for a whole
+/// `pull_expires`, and the server counts all of them as waiting. The bound only ends a broken run.
+async fn every_replica_waits_in_full(
+    consumer: &PullConsumer,
+    pulls: &mut Subscriber,
+    whole: &mut [bool; 3],
+    when: &str,
+) {
+    let note = |pull: async_nats::Message, whole: &mut [bool; 3]| {
+        let reply = pull.reply.expect("a pull request names its inbox");
+        let replica = INBOXES
+            .iter()
+            .position(|inbox| reply.starts_with(inbox))
+            .expect("a pull request of no replica");
+        let asked: Value = serde_json::from_slice(&pull.payload).expect("not a pull request");
+        // The protocol states `expires` in nanoseconds.
+        whole[replica] = asked["batch"] == 25
+            && asked["expires"].as_u64().map(Duration::from_nanos) == Some(WHOLE_EXPIRES);
+    };
+    // Read from the server only once every replica waits in full.
+    let mut waiting = None;
+    let state = async {
+        loop {
+            while let Some(Some(pull)) = pulls.next().now_or_never() {
+                note(pull, whole);
+            }
+            if whole.iter().all(|&whole| whole) {
+                let info = consumer.get_info().await.expect("consumer info failed");
+                waiting = Some(info.num_waiting);
+                if info.num_waiting == 3 {
+                    break;
+                }
+            }
+            // The server counts a request a moment after it is sent.
+            if let Ok(pull) = timeout(Duration::from_millis(50), pulls.next()).await {
+                note(pull.expect("the pull requests ended"), whole);
+            }
+        }
+    };
+    let reached = timeout(BROKEN, state).await.is_ok();
+    assert!(
+        reached,
+        "{when}: the replicas waiting for a whole batch are {whole:?}, num_waiting {waiting:?}"
+    );
+}
+
+/// The `pull_expires` of a whole wait.
+const WHOLE_EXPIRES: Duration = Duration::from_secs(5);
+/// Longer than anything a working subscription takes.
+const BROKEN: Duration = Duration::from_secs(30);
+
+// Which replica the server gives a message to is its own choice. What the crate answers for is
+// that each of them asks for a whole batch once the queue is empty, after a backlog as after a
+// burst.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_burst_after_a_drained_backlog_is_shared() {
+async fn every_subscription_waits_for_a_whole_batch_once_the_queue_is_empty() {
     let Some(fx) = JetStreamFixture::open("batch", "drained").await else {
         return;
     };
@@ -415,14 +409,30 @@ async fn a_burst_after_a_drained_backlog_is_shared() {
     for i in 0..1000u32 {
         fx.publish(LEAF, &i.to_le_bytes()).await;
     }
+    let consumer: PullConsumer = fx
+        .connected
+        .jetstream()
+        .get_stream(&fx.stream)
+        .await
+        .expect("get_stream failed")
+        .get_consumer("it-limits")
+        .await
+        .expect("get_consumer failed");
+    let mut pulls = pull_requests(&fx).await;
+    let url = connect_or_skip().await.expect("no server").0;
+    let replicas = [
+        replica(&url, INBOXES[0]).await,
+        replica(&url, INBOXES[1]).await,
+        replica(&url, INBOXES[2]).await,
+    ];
     let mut consumers = Vec::new();
-    for _ in 0..3 {
-        let consumer = fx
-            .connected
-            .subscribe_with(limited(&fx))
+    for replica in &replicas {
+        let descriptor = limited(&fx).pull_expires(NonZeroDuration::from_secs(nonzero!(5)));
+        let subscriber = replica
+            .subscribe_with(descriptor)
             .await
             .expect("the start failed");
-        consumers.push(consumer);
+        consumers.push(subscriber);
     }
     let [one, two, three] = consumers.as_mut_slice() else {
         unreachable!("three subscriptions were opened");
@@ -432,33 +442,38 @@ async fn a_burst_after_a_drained_backlog_is_shared() {
         let two = pin!(two.batches(nonzero!(25)));
         let three = pin!(three.batches(nonzero!(25)));
         let (mut one, mut two, mut three) = (Lent::new(one), Lent::new(two), Lent::new(three));
-        let shares: [AtomicUsize; 3] = Default::default();
-        let total = AtomicUsize::new(0);
-        let goal = AtomicUsize::new(1000);
-        let all = Notify::new();
-        let bursts = async {
-            all.notified().await;
-            for burst in ["first", "second"] {
-                sleep(SOON).await;
-                for share in &shares {
-                    share.store(0, Ordering::SeqCst);
-                }
-                total.store(0, Ordering::SeqCst);
-                goal.store(12, Ordering::SeqCst);
-                burst_in_one_go(&fx).await;
-                all.notified().await;
-                let got: Vec<_> = shares.iter().map(|n| n.load(Ordering::SeqCst)).collect();
-                assert!(
-                    got.iter().all(|&n| n >= 2),
-                    "the {burst} burst was shared as {got:?}"
-                );
+        let (read, mut payloads) = unbounded_channel();
+        let checks = async {
+            let mut whole = [false; 3];
+            for _ in 0..1000 {
+                timeout(BROKEN, payloads.recv())
+                    .await
+                    .expect("the backlog was not read");
             }
+            every_replica_waits_in_full(&consumer, &mut pulls, &mut whole, "after the backlog")
+                .await;
+
+            burst_in_one_go(&fx).await;
+            let mut burst = Vec::new();
+            while burst.len() < 12 {
+                let payload = timeout(BROKEN, payloads.recv())
+                    .await
+                    .expect("the burst was not read");
+                burst.extend(payload);
+            }
+            every_replica_waits_in_full(&consumer, &mut pulls, &mut whole, "after the burst").await;
+            while let Ok(payload) = payloads.try_recv() {
+                burst.push(payload);
+            }
+            burst.sort_unstable();
+            let published: Vec<_> = (0..12u8).map(|i| vec![i]).collect();
+            assert_eq!(burst, published, "the burst did not arrive once each");
         };
         tokio::select! {
-            () = bursts => {}
-            () = take(&mut one, &shares[0], &total, &goal, &all) => {}
-            () = take(&mut two, &shares[1], &total, &goal, &all) => {}
-            () = take(&mut three, &shares[2], &total, &goal, &all) => {}
+            () = checks => {}
+            () = take(&mut one, &read) => {}
+            () = take(&mut two, &read) => {}
+            () = take(&mut three, &read) => {}
         }
     }
     fx.teardown().await;

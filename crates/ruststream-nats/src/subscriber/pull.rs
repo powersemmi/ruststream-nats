@@ -32,7 +32,9 @@ pin_project! {
     /// the server says there are no more, or nothing has come for `expires` and [`GRACE`].
     pub(super) struct Pull<Answers> {
         answers: Answers,
+        asked: usize,
         due: usize,
+        expires: Duration,
         quiet: Duration,
         requested: Instant,
         // Whether a message has come since the silence was last counted: the clock is read only
@@ -40,6 +42,7 @@ pin_project! {
         heard: bool,
         #[pin]
         silence: Option<Sleep>,
+        ran_out: bool,
         done: bool,
     }
 }
@@ -54,6 +57,8 @@ pub(super) async fn open(
 ) -> Result<Pull<Subscriber>, BatchError> {
     let inbox = Subject::from(client.new_inbox());
     let answers = client.subscribe(inbox.clone()).await?;
+    // Made before the request is sent, so its age is never short of what the server counts.
+    let pull = Pull::new(answers, batch, expires);
     let request = BatchConfig {
         batch,
         expires: Some(expires),
@@ -61,20 +66,32 @@ pub(super) async fn open(
         ..BatchConfig::default()
     };
     consumer.request_batch(request, inbox).await?;
-    Ok(Pull::new(answers, batch, expires))
+    Ok(pull)
 }
 
 impl<Answers> Pull<Answers> {
     fn new(answers: Answers, batch: usize, expires: Duration) -> Self {
         Self {
             answers,
+            asked: batch,
             due: batch,
+            expires,
             quiet: expires.saturating_add(GRACE),
             requested: Instant::now(),
             heard: false,
             silence: None,
+            ran_out: false,
             done: false,
         }
+    }
+}
+
+impl<Answers> Pull<Answers> {
+    /// Whether the pull brought messages and the server then closed it because the queue had run
+    /// out: with `404 No Messages`, or, before server 2.12.4, with the status of an expiry ahead
+    /// of the expiry. A pull `max_ack_pending` stops is closed only when it expires.
+    pub(super) const fn ran_out(&self) -> bool {
+        self.ran_out
     }
 }
 
@@ -105,8 +122,11 @@ where
                     return Poll::Ready(Some(Ok(message)));
                 }
                 StatusCode::IDLE_HEARTBEAT => {}
-                StatusCode::NOT_FOUND | StatusCode::TIMEOUT => {
+                status @ (StatusCode::NOT_FOUND | StatusCode::TIMEOUT) => {
                     *this.done = true;
+                    *this.ran_out = *this.due < *this.asked
+                        && (status == StatusCode::NOT_FOUND
+                            || this.requested.elapsed() < *this.expires);
                     return Poll::Ready(None);
                 }
                 status => {
@@ -250,6 +270,50 @@ mod tests {
             assert_eq!(at_hand(&mut pull), "a");
             assert!(pull.next().now_or_never().expect("it waits").is_none());
         }
+    }
+
+    /// A pull of five that got one message and was then closed with `status`, `after` it was sent.
+    async fn closed(status: StatusCode, after: Duration) -> bool {
+        let (server, mut pull) = pull(5);
+        send(&server, answer(None, "a"));
+        assert_eq!(at_hand(&mut pull), "a");
+        advance(after).await;
+        send(&server, answer(Some(status), ""));
+        assert!(pull.next().now_or_never().expect("it waits").is_none());
+        pull.ran_out()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pull_closed_before_its_expiry_says_the_queue_ran_out() {
+        let early = EXPIRES / 2;
+        let expired = EXPIRES + Duration::from_millis(1);
+
+        // The word of a server from 2.12.4 on, at whatever time it comes.
+        assert!(closed(StatusCode::NOT_FOUND, early).await);
+        // An older server says it with the status of an expiry, ahead of the expiry.
+        assert!(closed(StatusCode::TIMEOUT, early).await);
+        // At its expiry a pull is closed whatever is left.
+        assert!(!closed(StatusCode::TIMEOUT, expired).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pull_without_that_word_says_nothing_of_the_queue() {
+        let (server, mut full) = pull(1);
+        send(&server, answer(None, "a"));
+        assert_eq!(at_hand(&mut full), "a");
+        assert!(full.next().now_or_never().expect("it waits").is_none());
+        assert!(!full.ran_out(), "served in full");
+
+        let (server, mut empty) = pull(5);
+        send(&server, answer(Some(StatusCode::NOT_FOUND), ""));
+        assert!(empty.next().await.is_none());
+        assert!(!empty.ran_out(), "it brought nothing");
+
+        let (server, mut silent) = pull(5);
+        send(&server, answer(None, "a"));
+        assert_eq!(at_hand(&mut silent), "a");
+        assert!(silent.next().await.is_none());
+        assert!(!silent.ran_out(), "the server never closed it");
     }
 
     #[tokio::test]

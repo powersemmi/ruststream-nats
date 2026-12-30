@@ -17,11 +17,11 @@ use futures::{FutureExt, Stream, StreamExt};
 use ruststream::runtime::{PublishExt, RustStreamError, SubscriptionEnd};
 use ruststream::{BatchSubscriber, ConnectedBroker, IncomingMessage, Settle, Subscriber};
 use ruststream_nats::prelude::*;
-use ruststream_nats::{NatsError, NatsMessage, NatsPublish, NonZeroDuration};
+use ruststream_nats::{NatsError, NatsMessage, NatsPublish, NatsSubscriber, NonZeroDuration};
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, timeout, timeout_at};
 
-use crate::fixtures::{JetStreamFixture, connect_or_skip, next_delivery};
+use crate::fixtures::{JetStreamFixture, connect_or_skip, consumer_info, next_delivery};
 use crate::lent::Lent;
 use crate::raw::raw;
 
@@ -43,15 +43,9 @@ async fn the_batch_size_caps_the_pull_batch() {
         return;
     };
 
-    let publisher = fx.connected.publisher(NatsPublish);
     let total = 7u8;
     for i in 0..total {
-        publisher
-            .message(&raw([i]))
-            .to(fx.subject(LEAF))
-            .publish()
-            .await
-            .expect("publish failed");
+        fx.publish(LEAF, &[i]).await;
     }
 
     let mut consumer = fx
@@ -214,7 +208,7 @@ async fn batches_can_be_reentered() {
 
 /// Puts a consumer with an operator's limits on the fixture's stream, for the descriptor of
 /// [`limited`] to read.
-async fn operators_limits(fx: &JetStreamFixture, limits: pull::Config) {
+pub(crate) async fn operators_limits(fx: &JetStreamFixture, limits: pull::Config) {
     fx.connected
         .jetstream()
         .get_stream(&fx.stream)
@@ -229,7 +223,7 @@ async fn operators_limits(fx: &JetStreamFixture, limits: pull::Config) {
         .expect("the operator's consumer was refused");
 }
 
-fn limited(fx: &JetStreamFixture) -> JetStreamSubject {
+pub(crate) fn limited(fx: &JetStreamFixture) -> JetStreamSubject {
     fx.consumer(LEAF).durable("it-limits")
 }
 
@@ -244,6 +238,11 @@ async fn first_batch(
         .subscribe_with(descriptor)
         .await
         .expect("the start failed");
+    next_len(&mut consumer, size).await
+}
+
+/// The size of the next batch of at most `size` that `consumer` reads, its messages acknowledged.
+async fn next_len(consumer: &mut NatsSubscriber, size: NonZeroUsize) -> usize {
     let batches = pin!(consumer.batches(size));
     let mut batches = Lent::new(batches);
     let batch = timeout(WAIT, batches.next())
@@ -305,6 +304,13 @@ async fn a_batch_holding_max_ack_pending_asks_for_no_more() {
         },
     )
     .await;
+    // Stored after the start: the first pull then waits for `pull_expires`, where one for a queue
+    // with messages in it waits 10 ms and a second request takes what the server has not sent.
+    let mut consumer = fx
+        .connected
+        .subscribe_with(limited(&fx))
+        .await
+        .expect("the start failed");
     for i in 0..30 {
         fx.publish(LEAF, &[i]).await;
     }
@@ -317,8 +323,11 @@ async fn a_batch_holding_max_ack_pending_asks_for_no_more() {
         .await
         .expect("subscribing to the pulls failed");
 
-    assert_eq!(first_batch(&fx, limited(&fx), nonzero!(25)).await, 10);
+    assert_eq!(next_len(&mut consumer, nonzero!(25)).await, 10);
 
+    // The batch can be handed over before the server has echoed a request sent for nothing. An
+    // answer to a later request of this connection comes after the echo.
+    consumer_info(&fx.connected, &fx.stream, "it-limits").await;
     let mut requests = 0;
     while pulls.next().now_or_never().flatten().is_some() {
         requests += 1;
@@ -557,45 +566,41 @@ async fn a_pause_starts_over_after_a_delivery() {
     fx.teardown().await;
 }
 
-// One batch is gathered from as many pulls as `max_batch` asks for, and a trickle keeps every one
+// One batch is gathered from as many pulls as `max_batch` asks for, and a backlog keeps every one
 // of them served, so the first pull's `pull_expires` bounds the gathering.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_batch_gathered_from_several_pulls_closes_at_pull_expires() {
-    let Some(fx) = JetStreamFixture::open("batch", "trickle").await else {
+    let Some(fx) = JetStreamFixture::open("batch", "backlog").await else {
         return;
     };
     operators_limits(
         &fx,
         pull::Config {
             max_batch: 1,
-            max_ack_pending: 10_000,
+            max_ack_pending: 100_000,
             ..Default::default()
         },
     )
     .await;
-    let publisher = fx.connected.publisher(NatsPublish);
-    let subject = fx.subject(LEAF);
-    let trickle = tokio::spawn(async move {
-        for i in 0..2000u16 {
-            publisher
-                .message(&raw(i.to_be_bytes()))
-                .to(&subject)
-                .publish()
-                .await
-                .expect("publish failed");
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    });
+    // Far more than one pull at a time can read within `pull_expires`.
+    let backlog = 20_000u16;
+    let client = fx.connected.jetstream().client().clone();
+    for i in 0..backlog {
+        client
+            .publish(fx.subject(LEAF), i.to_be_bytes().to_vec().into())
+            .await
+            .expect("publish failed");
+    }
+    client.flush().await.expect("flush failed");
 
     let descriptor = limited(&fx).pull_expires(NonZeroDuration::from_millis(nonzero!(500)));
-    let len = first_batch(&fx, descriptor, nonzero!(5000)).await;
+    let len = first_batch(&fx, descriptor, nonzero!(50_000)).await;
 
     assert!(
-        !trickle.is_finished(),
-        "the batch waited for the trickle to end"
+        len < usize::from(backlog),
+        "the batch read the whole backlog"
     );
     assert!(len > 1, "one pull closed the batch");
-    trickle.abort();
     fx.teardown().await;
 }
 

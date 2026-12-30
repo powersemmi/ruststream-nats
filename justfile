@@ -47,7 +47,7 @@ test-brokers: brokers-up
     NATS_TEST_URL=nats://127.0.0.1:4222 \
     RUSTSTREAM_REQUIRE_LIVE=1 \
         cargo test -p ruststream-nats --test suite -- --test-threads=1 \
-        integration_nats:: integration_nats_batch:: integration_nats_consumer:: \
+        integration_nats:: integration_nats_batch:: integration_nats_batch_slow:: integration_nats_consumer:: \
         integration_nats_retry:: integration_nats_shutdown:: publish_allocations::
 
 # What this crate costs over the async-nats client it wraps: one scenario run as a RustStream

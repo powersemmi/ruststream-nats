@@ -42,7 +42,7 @@ tracing-subscriber = { version = "0.3.19", default-features = false, features = 
 # Not used directly: `sharded-slab` under `tracing-subscriber` asks for `lazy_static` 1 and does not
 # compile with a release before 1.0.2.
 lazy_static = "1.0.2"
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "test-util"] }
 
 [dependencies]
 ruststream = { workspace = true, default-features = false }

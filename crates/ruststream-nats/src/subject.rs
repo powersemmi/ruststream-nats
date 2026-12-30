@@ -596,7 +596,9 @@ impl JetStreamSubject {
     }
 
     /// How long a fetch of a batch that finds nothing waits, and how long a batch gathered from
-    /// several fetches may take. A fetch takes what is there without waiting to fill up.
+    /// several fetches goes on sending them. A fetch takes what is there without waiting to fill up.
+    /// A batch goes on while its messages arrive. Where the server does not say that the pull is
+    /// over, the batch ends once nothing has come for this long and 5 seconds more.
     /// Defaults to 5 seconds, or to the consumer's `max_expires` where that is less; a value named
     /// here above `max_expires` fails the first batch read and ends the batch stream. Has no
     /// effect on the per-message [`Subscriber::stream`](ruststream::Subscriber::stream) path.

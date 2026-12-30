@@ -455,8 +455,8 @@ where
     refusals
 }
 
-// The server answers a pull it refuses at once, and the client refuses one for a pinned consumer
-// without asking, so a failed pull has to wait before the next one.
+// The server answers a pull it refuses at once, as it does one for a pinned consumer that names no
+// priority group, so a failed pull has to wait before the next one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_pull_is_asked_again_after_a_growing_pause() {
     let Some(fx) = JetStreamFixture::open("batch", "pinned").await else {

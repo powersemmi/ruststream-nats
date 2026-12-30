@@ -6,6 +6,8 @@
 //! reports `ok` exactly like one that ran. The live job therefore sets `RUSTSTREAM_REQUIRE_LIVE`,
 //! and under that flag every skip becomes a failure naming what it wanted.
 
+pub(crate) mod proxy;
+
 use std::fmt::Display;
 
 /// The variable a job sets to say it stood a server up, so skipping past it is a defect.

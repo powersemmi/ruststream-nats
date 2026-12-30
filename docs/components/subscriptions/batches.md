@@ -21,7 +21,7 @@ No pull stays open past its batch, so no message waits in the client while the h
 An empty batch waits for a message for [`pull_expires`](api:ruststream_nats::JetStreamSubject::pull_expires), 5 seconds by default, and then asks again.
 The server ends such a fetch at once when the pulls of other replicas already wait for all that is pending; the next one is sent 100 ms later.
 A subscription that finds nothing may ask the server about its consumer, at most once in `pull_expires`, to learn whether the queue is empty.
-The question takes the right to publish to `$JS.API.CONSUMER.INFO.<stream>.<consumer>`; without it batches still come, and the subscription logs one warning.
+The question takes the right to publish to `$JS.API.CONSUMER.INFO.<stream>.<consumer>`; without it batches still come, the subscription logs one warning, and it cannot learn that its consumer is gone.
 Where the server does not say that a pull is over, the batch ends once nothing has come for `pull_expires` and 5 seconds more.
 `pull_expires` takes a [`NonZeroDuration`](api:ruststream_nats::NonZeroDuration), because a fetch that expires at once would spin.
 A consumer's `max_batch` below `n` makes one batch out of several pulls: it is handed over at `n`, when nothing is left, or after the pull during which `pull_expires` passed since the first one.
@@ -29,6 +29,13 @@ A batch never holds more than the consumer's `max_ack_pending`, even where `n` i
 The consumer's `max_expires` shortens the default wait.
 A `pull_expires` named above `max_expires` fails the first batch read and ends the subscription.
 Any other pull the server or the client refuses is logged and asked again after a pause: 100 ms, doubled with each further refusal up to 5 seconds, until a batch arrives.
+Messages already gathered are handled first.
+After a pull the server refused, the subscription asks the server about its consumer before it sends the next one.
+It ends with one closing error when the consumer or its stream is deleted, when the consumer is deleted and made anew, or when its `max_batch` or `max_expires` now forbids the pull.
+[`on_subscription_end`](api:ruststream::runtime::RustStream::on_subscription_end) says what the service does then.
+A consumer made anew is read again once the service restarts, which `SubscriptionEnd::FailFast` and a supervisor give.
+A leader change or a server restart leaves the subscription reading.
+A question nothing answers is repeated after a later refusal, at most once in `pull_expires`.
 Core NATS has no batch on the wire, so the client collects up to `n` deliveries and closes a short batch 10 ms after its first one.
 One outcome settles every message of the batch.
 A `Vec<HandlerOutcome>` settles message `i` with outcome `i`.

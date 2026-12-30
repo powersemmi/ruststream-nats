@@ -30,7 +30,7 @@ asyncapi = ["ruststream/asyncapi", "dep:serde"]
 [dev-dependencies]
 # The conformance harness drives the testing-feature broker; macros + json power the runnable
 # nats_* examples (the docs site embeds their snippets), and serde decodes their message types.
-ruststream = { workspace = true, features = ["conformance", "testing", "macros", "json", "asyncapi"] }
+ruststream = { workspace = true, features = ["conformance", "testing", "macros", "json", "asyncapi", "tracing"] }
 # Builds the examples' tests into one test binary (`tests/examples.rs`) instead of a test binary
 # per example. It lives in the core repository and is not published: a dev-dependency without a
 # version is dropped on publish.

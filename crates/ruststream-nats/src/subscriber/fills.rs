@@ -538,13 +538,28 @@ mod tests {
         Ask: FnMut() -> Asking + 'a,
         Asking: Future<Output = Answer> + 'a,
     {
+        // Messages are pending, so the first request is a look.
+        opened_on(5, sent, jetstream, ask, may_ask)
+    }
+
+    /// The batches of a subscription that opens on a consumer with `pending` messages to deliver.
+    fn opened_on<'a, Ask, Asking>(
+        pending: u64,
+        sent: &'a Sent,
+        jetstream: JetStream,
+        ask: Ask,
+        may_ask: &'a mut bool,
+    ) -> impl BatchStream<Vec<NatsMessage>, Error = NatsError> + 'a
+    where
+        Ask: FnMut() -> Asking + 'a,
+        Asking: Future<Output = Answer> + 'a,
+    {
         Pulls::new(
             serve(sent),
             jetstream,
             EXPIRES,
             NonZeroUsize::new(SIZE).expect("not zero"),
-            // Messages are pending, so the first request is a look.
-            &consumer(5, 0),
+            &consumer(pending, 0),
             Question::new(ask, may_ask),
         )
     }
@@ -636,6 +651,51 @@ mod tests {
         deliver(&sent, message(1, 0));
 
         assert_eq!(next(&mut batches, Duration::ZERO).await, Some(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_that_leaves_nothing_behind_is_followed_by_a_whole_wait() {
+        let (sent, mut may_ask) = (Sent::default(), true);
+        let mut batches = pin!(batches(
+            &sent,
+            context().await,
+            pending::<Answer>,
+            &mut may_ask
+        ));
+        // The look finds nothing, and the wait that follows is for one message.
+        assert_eq!(next(&mut batches, ASK_FOR / 2).await, None);
+        deliver(&sent, message(1, 0));
+        assert_eq!(next(&mut batches, Duration::ZERO).await, Some(1));
+        assert_eq!(next(&mut batches, ASK_FOR / 2).await, None);
+
+        assert_eq!(
+            asked(&sent),
+            [
+                (SIZE, Some(TOP_UP_EXPIRES)),
+                (1, Some(ASK_FOR)),
+                (SIZE, None)
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_consumer_is_waited_on_in_full_and_again_once_the_queue_runs_out() {
+        let (sent, mut may_ask) = (Sent::default(), true);
+        let mut batches = pin!(opened_on(
+            0,
+            &sent,
+            context().await,
+            pending::<Answer>,
+            &mut may_ask
+        ));
+        assert_eq!(next(&mut batches, EXPIRES / 2).await, None);
+        // Its last message says more is pending: only the server's close says the queue ran out.
+        deliver(&sent, message(1, 5));
+        deliver(&sent, status(StatusCode::NOT_FOUND));
+        assert_eq!(next(&mut batches, Duration::ZERO).await, Some(1));
+        assert_eq!(next(&mut batches, EXPIRES / 2).await, None);
+
+        assert_eq!(asked(&sent), [(SIZE, None), (SIZE, None)]);
     }
 
     /// The pulls sent when a consumer is said to have nothing pending, having delivered up to

@@ -17,7 +17,7 @@ use std::num::NonZeroUsize;
 use std::{pin::Pin, time::Duration};
 use tracing::warn;
 
-use self::ask::{ASK_FOR, Question, ask};
+use self::ask::{ASK_FOR, Question, Standing, ask};
 #[cfg(feature = "testing")]
 use self::fills::InProcessPulls;
 use self::fills::{Pulls, Refused, Sides};
@@ -63,8 +63,8 @@ struct JetStreamKind {
     stream_name: String,
     /// As the descriptor named it; a batch stream measures it against the consumer's limit.
     pull_expires: Option<Duration>,
-    /// Cleared once the server did not answer about the consumer.
-    may_ask: bool,
+    /// What it learned of its consumer, kept from one batch stream to the next.
+    standing: Standing,
 }
 
 /// The plain Core NATS subscription: one delivery per stream item, which is what
@@ -248,7 +248,7 @@ impl NatsSubscriber {
                 jetstream,
                 stream_name,
                 pull_expires,
-                may_ask: true,
+                standing: Standing::new(),
             })),
         }
     }
@@ -319,7 +319,7 @@ impl BatchSubscriber for NatsSubscriber {
     /// that finds nothing while it does not know the queue to be empty waits for one message, and
     /// may ask the server about its consumer beside that wait, at most once in `pull_expires`: the
     /// question takes the right to publish to `$JS.API.CONSUMER.INFO.<stream>.<consumer>`, and one
-    /// that goes unanswered is logged and not repeated. A batch that
+    /// that goes unanswered is logged, after which none of this kind is made. A batch that
     /// waited on an empty queue asks for all it may hold, so where a burst then reaches
     /// `max_ack_pending`, it is handed over when `pull_expires` runs out. Where the server does
     /// not say that a pull is over, the batch ends once nothing has come for `pull_expires` and
@@ -332,9 +332,20 @@ impl BatchSubscriber for NatsSubscriber {
     /// # Errors
     ///
     /// A fill returns [`NatsError::JetStream`] when a pull fails. The next pull then waits 100 ms,
-    /// twice as long after each further failure up to 5 s, until a batch is delivered. A
-    /// `pull_expires` named above the
-    /// consumer's `max_expires` is returned once, and the stream then ends.
+    /// twice as long after each further failure up to 5 s, until a batch is delivered. Messages a
+    /// batch had already gathered are handed over first, and the failure is then only logged.
+    ///
+    /// After a pull the server refused, the next one also waits for what the server says of the
+    /// consumer, for 1 s at most. The stream yields one closing error and then ends when the
+    /// consumer or its stream is gone, when the consumer was deleted and made anew since the
+    /// subscription opened it, or when its `max_batch` or `max_expires` now forbids the refused
+    /// pull. A consumer made anew is read again only by a service started anew. Anything else,
+    /// a leader change and a server restart among it, leaves the stream reading. A question
+    /// nothing answers, as without the right above, is repeated after a later refusal, at most
+    /// once in `pull_expires`.
+    ///
+    /// A `pull_expires` named above the consumer's `max_expires` when the subscription opens is
+    /// returned once, and the stream then ends.
     ///
     /// Drive a subscriber through either [`Subscriber::stream`] or `batches`, not both at once:
     /// on `JetStream` each issues its own pull requests, so deliveries would be split between
@@ -355,7 +366,7 @@ impl BatchSubscriber for NatsSubscriber {
             SubscriberKind::JetStream(js) => {
                 let consumer = &js.consumer;
                 let client = &js.client;
-                let may_ask = &mut js.may_ask;
+                let standing = &mut js.standing;
                 let jetstream = js.jetstream.clone();
                 let pulls = match consumer::pull_expires(consumer, js.pull_expires) {
                     Ok(expires) => Sides::left(Pulls::new(
@@ -367,7 +378,11 @@ impl BatchSubscriber for NatsSubscriber {
                         expires,
                         size,
                         consumer.cached_info(),
-                        Question::new(move || ask(consumer, ASK_FOR.min(expires)), may_ask),
+                        Question::new(
+                            move || ask(consumer, ASK_FOR.min(expires)),
+                            standing,
+                            consumer.cached_info(),
+                        ),
                     )),
                     // Every pull would be refused the same way, so the subscription ends.
                     Err(err) => Sides::right(Refused::new(err)),

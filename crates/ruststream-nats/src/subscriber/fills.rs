@@ -7,7 +7,9 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use async_nats::jetstream::consumer::pull::{Batch, BatchError};
+use async_nats::Subscriber;
+use async_nats::jetstream::consumer::pull::BatchError;
+use async_nats::jetstream::{Context as JetStream, Message as Delivery};
 use futures::Stream;
 use pin_project_lite::pin_project;
 use ruststream::BatchStream;
@@ -21,6 +23,7 @@ use crate::message::JetStreamMessage;
 use crate::{error::NatsError, message::NatsMessage};
 
 use super::jetstream_message;
+use super::pull::Pull;
 
 /// How long a pull that only tops a batch up waits when nothing is left for it: the server answers
 /// an empty pull when it expires, and the batch already holds messages. It matches the window a
@@ -80,7 +83,10 @@ pin_project! {
         fetch: Fetch,
         #[pin]
         fetching: Option<Fetching>,
-        batch: Option<Batch>,
+        #[pin]
+        batch: Option<Pull<Subscriber>>,
+        // What a delivery is acknowledged through.
+        jetstream: JetStream,
         size: NonZeroUsize,
         // The most one request may ask for, the most one batch can hold unacknowledged, and what
         // the request in flight has yet to deliver.
@@ -101,7 +107,7 @@ pin_project! {
 impl<Fetch, Fetching> Pulls<Fetch, Fetching>
 where
     Fetch: FnMut(usize, Option<Duration>) -> Fetching,
-    Fetching: Future<Output = Result<Batch, BatchError>>,
+    Fetching: Future<Output = Result<Pull<Subscriber>, BatchError>>,
 {
     /// Batches of at most `size`, pulled by calls of `fetch` with the messages to ask for and,
     /// for a pull that tops a batch up, the longest it may wait. `max_batch` is the consumer's
@@ -109,6 +115,7 @@ where
     /// zero or less means none. `expires` is how long a pull waits.
     pub(super) fn new(
         fetch: Fetch,
+        jetstream: JetStream,
         expires: Duration,
         size: NonZeroUsize,
         max_batch: i64,
@@ -122,6 +129,7 @@ where
             fetch,
             fetching: None,
             batch: None,
+            jetstream,
             size,
             max_request: within(max_batch),
             max_held: within(max_ack_pending),
@@ -137,7 +145,7 @@ where
 impl<Fetch, Fetching> BatchStream<Vec<NatsMessage>> for Pulls<Fetch, Fetching>
 where
     Fetch: FnMut(usize, Option<Duration>) -> Fetching,
-    Fetching: Future<Output = Result<Batch, BatchError>>,
+    Fetching: Future<Output = Result<Pull<Subscriber>, BatchError>>,
 {
     type Error = NatsError;
 
@@ -148,19 +156,22 @@ where
     ) -> Poll<Option<Result<(), NatsError>>> {
         let mut this = self.project();
         loop {
-            if let Some(batch) = this.batch.as_mut() {
-                match ready!(Pin::new(batch).poll_next(cx)) {
+            if let Some(batch) = this.batch.as_mut().as_pin_mut() {
+                match ready!(batch.poll_next(cx)) {
                     Some(Ok(message)) => {
-                        slot.push(jetstream_message(message));
+                        slot.push(jetstream_message(Delivery {
+                            message,
+                            context: this.jetstream.clone(),
+                        }));
                         *this.due = this.due.saturating_sub(1);
                         if slot.len() < this.size.get() {
                             continue;
                         }
                     }
                     Some(Err(err)) if slot.is_empty() => {
-                        *this.batch = None;
+                        this.batch.set(None);
                         hold_off(this.pause.as_mut(), this.backoff);
-                        return Poll::Ready(Some(Err(NatsError::JetStream(err))));
+                        return Poll::Ready(Some(Err(NatsError::JetStream(Box::new(err)))));
                     }
                     Some(Err(err)) => warn!(
                         target: "ruststream::nats",
@@ -171,7 +182,7 @@ where
                     // server ends it at once where the pulls already waiting would take all that is
                     // pending, and it would end the next one the same way.
                     None if slot.is_empty() => {
-                        *this.batch = None;
+                        this.batch.set(None);
                         if this
                             .deadline
                             .is_some_and(|deadline| Instant::now() < deadline)
@@ -188,12 +199,12 @@ where
                             .deadline
                             .is_none_or(|deadline| Instant::now() < deadline) =>
                     {
-                        *this.batch = None;
+                        this.batch.set(None);
                         continue;
                     }
                     None => {}
                 }
-                *this.batch = None;
+                this.batch.set(None);
                 *this.backoff = Duration::ZERO;
                 return Poll::Ready(Some(Ok(())));
             }
@@ -215,7 +226,7 @@ where
             let fetched = ready!(fetching.poll(cx));
             this.fetching.set(None);
             match fetched {
-                Ok(batch) => *this.batch = Some(batch),
+                Ok(batch) => this.batch.set(Some(batch)),
                 Err(err) if !slot.is_empty() => {
                     warn!(
                         target: "ruststream::nats",

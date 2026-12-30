@@ -609,6 +609,7 @@ impl ConnectedNatsBroker {
             messages,
             consumer,
             pull_expires,
+            ctx,
         ))
     }
 }

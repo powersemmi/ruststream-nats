@@ -6,6 +6,8 @@
     allow(clippy::infallible_destructuring_match)
 )]
 
+use async_nats::Client;
+use async_nats::jetstream::Context as JetStream;
 use async_nats::jetstream::consumer::{PullConsumer, pull::Stream as PullStream};
 use futures::stream::poll_fn;
 use futures::{Stream, StreamExt, future::Either};
@@ -20,6 +22,7 @@ use self::fills::InProcessPulls;
 use self::fills::{Pulls, Refused, Sides};
 
 mod fills;
+mod pull;
 
 #[cfg(feature = "testing")]
 use crate::in_process::{Consumer, Feed};
@@ -52,6 +55,9 @@ enum SubscriberKind {
 struct JetStreamKind {
     inner: Pin<Box<PullStream>>,
     consumer: PullConsumer,
+    // A batch sends its pulls on this and acknowledges through `jetstream`.
+    client: Client,
+    jetstream: JetStream,
     stream_name: String,
     /// As the descriptor named it; a batch stream measures it against the consumer's limit.
     pull_expires: Option<Duration>,
@@ -227,12 +233,15 @@ impl NatsSubscriber {
         inner: PullStream,
         consumer: PullConsumer,
         pull_expires: Option<Duration>,
+        jetstream: JetStream,
     ) -> Self {
         Self {
             subject,
             kind: SubscriberKind::JetStream(Box::new(JetStreamKind {
                 inner: Box::pin(inner),
                 consumer,
+                client: jetstream.client(),
+                jetstream,
                 stream_name,
                 pull_expires,
             })),
@@ -296,12 +305,15 @@ impl BatchSubscriber for NatsSubscriber {
     /// `JetStream` batches on the wire: one batch is one pull `fetch` of up to `size` messages (or
     /// several, none above the consumer's `max_batch`), and never more than the consumer's
     /// `max_ack_pending`. It takes what the consumer has and does not wait to fill up. A fetch that
-    /// finds nothing waits [`pull_expires`](crate::JetStreamSubject::pull_expires) and is sent again,
-    /// so a fill never hands over an empty batch; one the server ends sooner, because the pulls
-    /// already waiting would take all that is pending, is sent again after 100 ms. Several pulls
-    /// are gathered for no longer than `pull_expires`. Core NATS has no wire-level batching,
-    /// so its batches are assembled on the client by the framework's [`BufferedSubscriber`]: a
-    /// batch closes at `size` deliveries or 10 ms after its first one, whichever comes first.
+    /// finds nothing waits [`pull_expires`](crate::JetStreamSubject::pull_expires) and is sent
+    /// again, so a fill never hands over an empty batch; one the server ends sooner, because the
+    /// pulls already waiting would take all that is pending, is sent again after 100 ms. A batch
+    /// goes on while its messages arrive. Where the server does not say that the pull is over, the
+    /// batch ends once nothing has come for `pull_expires` and 5 seconds more. Of several pulls, no
+    /// further one is sent once `pull_expires` has passed since the first. Core NATS has no
+    /// wire-level batching, so its batches are assembled on the client by the framework's
+    /// [`BufferedSubscriber`]: a batch closes at `size` deliveries or 10 ms after its first one,
+    /// whichever comes first.
     ///
     /// # Errors
     ///
@@ -328,17 +340,16 @@ impl BatchSubscriber for NatsSubscriber {
             SubscriberKind::Core(core) => Sides::left(core.batches(size)),
             SubscriberKind::JetStream(js) => {
                 let consumer = &js.consumer;
+                let client = &js.client;
+                let jetstream = js.jetstream.clone();
                 let limits = &consumer.cached_info().config;
                 let pulls = match consumer::pull_expires(consumer, js.pull_expires) {
                     Ok(expires) => Sides::left(Pulls::new(
                         move |max, at_most: Option<Duration>| {
                             let expires = at_most.map_or(expires, |at_most| at_most.min(expires));
-                            consumer
-                                .fetch()
-                                .max_messages(max)
-                                .expires(expires)
-                                .messages()
+                            pull::open(consumer, client, max, expires)
                         },
+                        jetstream,
                         expires,
                         size,
                         limits.max_batch,

@@ -100,6 +100,11 @@ impl<Answers> Pull<Answers> {
     pub(super) const fn ran_out(&self) -> bool {
         self.ran_out
     }
+
+    /// The messages the pull asked for and how long the server was to hold it.
+    pub(super) const fn request(&self) -> (usize, Duration) {
+        (self.asked, self.expires)
+    }
 }
 
 impl<Answers> Stream for Pull<Answers>

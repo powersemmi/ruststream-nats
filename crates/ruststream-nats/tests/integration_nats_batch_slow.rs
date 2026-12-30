@@ -11,7 +11,7 @@ use futures::{FutureExt, StreamExt};
 use ruststream::{BatchSubscriber, Broker, ConnectedBroker, IncomingMessage, Settle};
 use ruststream_nats::prelude::*;
 use ruststream_nats::{ConnectedNatsBroker, NonZeroDuration};
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::fixtures::JetStreamFixture;
 use crate::lent::Lent;
@@ -51,39 +51,45 @@ async fn store(fx: &JetStreamFixture, count: u8, len: usize) {
     }
 }
 
-/// A batch that takes longer to arrive than `pull_expires` and five seconds is one batch.
+// Each test stores after it subscribed: the first pull then finds the queue empty by the start
+// and waits for `pull_expires`. A pull for a queue with messages in it waits 10 ms, and the server
+// closes it with what it has sent by then.
+
+/// A batch that takes longer to arrive than `pull_expires` and five seconds goes on while its
+/// messages arrive: every one comes, in order and on its first delivery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_batch_goes_on_while_its_messages_arrive() {
     let Some((fx, linked, _proxy)) = over("slow", SLOW).await else {
         return;
     };
-    store(&fx, MESSAGES, PAYLOAD).await;
     let mut consumer = linked
         .subscribe_with(descriptor(&fx, NonZeroDuration::from_secs(nonzero!(1))))
         .await
         .expect("the start failed");
+    store(&fx, MESSAGES, PAYLOAD).await;
     {
         let batches = pin!(consumer.batches(nonzero!(12)));
         let mut batches = Lent::new(batches);
-        let started = Instant::now();
-        let batch = timeout(Duration::from_secs(20), batches.next())
-            .await
-            .expect("timed out waiting for batch")
-            .expect("stream ended")
-            .expect("batch error");
-        assert!(
-            started.elapsed() > Duration::from_secs(6),
-            "the link was not slow enough to try the batch"
-        );
-        let seen: Vec<_> = batch
-            .iter()
-            .map(|message| (message.payload()[0], message.redelivery_count()))
-            .collect();
+        let until = Instant::now() + Duration::from_secs(20);
+        let mut seen = Vec::new();
+        let (mut since, mut longest) = (Instant::now(), Duration::ZERO);
+        while seen.len() < usize::from(MESSAGES) {
+            let Ok(batch) = timeout_at(until, batches.next()).await else {
+                break;
+            };
+            longest = longest.max(since.elapsed());
+            since = Instant::now();
+            for message in batch.expect("stream ended").expect("batch error") {
+                seen.push((message.payload()[0], message.redelivery_count()));
+                message.ack().await.expect("ack failed");
+            }
+        }
         let expected: Vec<_> = (0..MESSAGES).map(|number| (number, Some(1))).collect();
         assert_eq!(seen, expected);
-        for message in batch {
-            message.ack().await.expect("ack failed");
-        }
+        assert!(
+            longest > Duration::from_secs(6),
+            "no batch took long enough to try the link: {longest:?}"
+        );
     }
     drop(consumer);
     linked.shutdown().await.expect("shutdown failed");
@@ -109,7 +115,6 @@ async fn a_slow_batch_loses_nothing_of_a_consumer_that_delivers_once() {
         })
         .await
         .expect("the operator's consumer was refused");
-    store(&fx, MESSAGES, PAYLOAD).await;
     let mut consumer = linked
         .subscribe_with(
             fx.consumer(LEAF)
@@ -118,13 +123,14 @@ async fn a_slow_batch_loses_nothing_of_a_consumer_that_delivers_once() {
         )
         .await
         .expect("the start failed");
+    store(&fx, MESSAGES, PAYLOAD).await;
     let mut seen = Vec::new();
     {
         let batches = pin!(consumer.batches(nonzero!(12)));
         let mut batches = Lent::new(batches);
         let until = Instant::now() + Duration::from_secs(20);
         while seen.len() < usize::from(MESSAGES) {
-            let Ok(batch) = tokio::time::timeout_at(until, batches.next()).await else {
+            let Ok(batch) = timeout_at(until, batches.next()).await else {
                 break;
             };
             for message in batch.expect("stream ended").expect("batch error") {
@@ -145,7 +151,6 @@ async fn a_pull_the_server_stops_answering_hands_over_the_batch() {
     let Some((fx, linked, _proxy)) = over("silent", Link::SilentFromTheFirstStatus).await else {
         return;
     };
-    store(&fx, 2, 8).await;
     let mut pulls = fx
         .connected
         .jetstream()
@@ -154,9 +159,10 @@ async fn a_pull_the_server_stops_answering_hands_over_the_batch() {
         .await
         .expect("subscribing to the pulls failed");
     let mut consumer = linked
-        .subscribe_with(descriptor(&fx, NonZeroDuration::from_millis(nonzero!(1))))
+        .subscribe_with(descriptor(&fx, NonZeroDuration::from_secs(nonzero!(1))))
         .await
         .expect("the start failed");
+    store(&fx, 2, 8).await;
     {
         let batches = pin!(consumer.batches(nonzero!(5)));
         let mut batches = Lent::new(batches);
@@ -196,11 +202,11 @@ async fn a_refusal_after_messages_hands_the_batch_over() {
     let Some((fx, linked, _proxy)) = over("refused", Link::Refusing).await else {
         return;
     };
-    store(&fx, 2, 8).await;
     let mut consumer = linked
         .subscribe_with(descriptor(&fx, NonZeroDuration::from_millis(nonzero!(300))))
         .await
         .expect("the start failed");
+    store(&fx, 2, 8).await;
     {
         let batches = pin!(consumer.batches(nonzero!(5)));
         let mut batches = Lent::new(batches);

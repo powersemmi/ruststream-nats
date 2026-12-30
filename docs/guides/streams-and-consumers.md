@@ -125,7 +125,7 @@ The returned outcome settles every message of it.
 </TabItem>
 </Tabs>
 
-The mount site names the batch size: `batch(100)` asks the server for up to a hundred messages in one pull.
+The mount site names the batch size: `batch(100)` takes up to a hundred messages at a time.
 [`pull_expires`](api:ruststream_nats::JetStreamSubject::pull_expires) on the descriptor says how long a pull with nothing to take waits, here one second; messages that are there are handed over at once, in a smaller batch.
 The default is five seconds.
 

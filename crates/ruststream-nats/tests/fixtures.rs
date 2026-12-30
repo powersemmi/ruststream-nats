@@ -9,7 +9,7 @@ use futures::{Stream, StreamExt};
 use ruststream::runtime::PublishExt;
 use ruststream::{Broker, ConnectedBroker};
 use ruststream_nats::{
-    ConnectedNatsBroker, JetStreamSubject, NatsBroker, NatsError, NatsMessage, NatsPublish,
+    ConnectedNatsBroker, JetStreamPublish, JetStreamSubject, NatsBroker, NatsError, NatsMessage,
 };
 use tokio::time::timeout;
 
@@ -130,9 +130,10 @@ impl JetStreamFixture {
         JetStreamSubject::new(self.subject(leaf), self.stream.clone())
     }
 
+    /// Returns once the stream has stored the message, so what a test does next finds it there.
     pub(crate) async fn publish(&self, leaf: &str, payload: &[u8]) {
         self.connected
-            .publisher(NatsPublish)
+            .publisher(JetStreamPublish::default())
             .message(&raw(payload))
             .to(self.subject(leaf))
             .publish()

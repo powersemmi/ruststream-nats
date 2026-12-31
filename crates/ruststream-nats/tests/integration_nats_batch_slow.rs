@@ -51,7 +51,7 @@ async fn store(fx: &JetStreamFixture, count: u8, len: usize) {
     }
 }
 
-// Each test stores after it subscribed: the first pull then finds the queue empty by the start
+// Each test but the one of a stored message stores after it subscribed: the first pull then finds the queue empty by the start
 // and waits for `pull_expires`. A pull for a queue with messages in it waits 10 ms, and the server
 // closes it with what it has sent by then.
 
@@ -140,6 +140,58 @@ async fn a_slow_batch_loses_nothing_of_a_consumer_that_delivers_once() {
         }
     }
     assert_eq!(seen, (0..MESSAGES).collect::<Vec<_>>());
+    drop(consumer);
+    linked.shutdown().await.expect("shutdown failed");
+    fx.teardown().await;
+}
+
+/// A message that was there before the subscription is waited for as long as one that comes later:
+/// the pull that takes it waits 10 ms for the server, and the link needs six and a half seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stored_message_longer_on_the_way_than_a_short_pull_is_not_lost() {
+    let Some((fx, linked, _proxy)) = over("stored", SLOW).await else {
+        return;
+    };
+    fx.connected
+        .jetstream()
+        .get_stream(&fx.stream)
+        .await
+        .expect("get_stream failed")
+        .create_consumer(pull::Config {
+            durable_name: Some("it-stored".to_owned()),
+            filter_subject: fx.subject(LEAF),
+            max_deliver: 1,
+            ..Default::default()
+        })
+        .await
+        .expect("the operator's consumer was refused");
+    store(&fx, 1, 10 * PAYLOAD).await;
+    let mut consumer = linked
+        .subscribe_with(
+            fx.consumer(LEAF)
+                .durable("it-stored")
+                .pull_expires(NonZeroDuration::from_secs(nonzero!(5))),
+        )
+        .await
+        .expect("the start failed");
+    {
+        let batches = pin!(consumer.batches(nonzero!(12)));
+        let mut batches = Lent::new(batches);
+        let started = Instant::now();
+        let batch = timeout(Duration::from_secs(20), batches.next())
+            .await
+            .expect("the message was lost")
+            .expect("stream ended")
+            .expect("batch error");
+        assert!(
+            started.elapsed() > Duration::from_secs(6),
+            "the link was not slow enough to try the pull"
+        );
+        assert_eq!(batch.len(), 1);
+        for message in batch {
+            message.ack().await.expect("ack failed");
+        }
+    }
     drop(consumer);
     linked.shutdown().await.expect("shutdown failed");
     fx.teardown().await;

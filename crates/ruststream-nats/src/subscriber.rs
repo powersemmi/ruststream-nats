@@ -322,8 +322,8 @@ impl BatchSubscriber for NatsSubscriber {
     /// that goes unanswered is logged and not repeated. A batch that
     /// waited on an empty queue asks for all it may hold, so where a burst then reaches
     /// `max_ack_pending`, it is handed over when `pull_expires` runs out. Where the server does
-    /// not say that a pull is over, the batch ends once nothing has come for 5 seconds past the
-    /// pull's expiry. Of several pulls, no further one is sent once `pull_expires` has passed
+    /// not say that a pull is over, the batch ends once nothing has come for `pull_expires` and
+    /// 5 seconds more. Of several pulls, no further one is sent once `pull_expires` has passed
     /// since the first. Core NATS has no
     /// wire-level batching, so its batches are assembled on the client by the framework's
     /// [`BufferedSubscriber`]: a batch closes at `size` deliveries or 10 ms after its first one,
@@ -360,8 +360,8 @@ impl BatchSubscriber for NatsSubscriber {
                 let pulls = match consumer::pull_expires(consumer, js.pull_expires) {
                     Ok(expires) => Sides::left(Pulls::new(
                         move |max, at_most: Option<Duration>| {
-                            let expires = at_most.map_or(expires, |at_most| at_most.min(expires));
-                            pull::open(consumer, client, max, expires)
+                            let wait = at_most.map_or(expires, |at_most| at_most.min(expires));
+                            pull::open(consumer, client, max, wait, expires)
                         },
                         jetstream,
                         expires,

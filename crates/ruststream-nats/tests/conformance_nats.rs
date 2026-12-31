@@ -5,7 +5,7 @@
 //! through the crate's own descriptor, publishes and settlements from runtimes that stop, the
 //! delayed nack of a consumer, and the handles that outlive `shutdown`. `settlement` holds `ack`,
 //! `nack` and an unsettled drop to their meaning; `retry::redelivery_address` holds the address a
-//! Core subject, a consumer filter and a bare name report for a retry copy; `publish_options`
+//! Core subject and a bare name report for a retry copy; `publish_options`
 //! holds the `JetStream` publisher's per-message settings, and `keyed_order` the key a delivery
 //! reports to the keyed worker lanes. The capability suites cover request/reply and batches.
 //!

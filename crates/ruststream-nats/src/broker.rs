@@ -17,7 +17,7 @@ use std::future::Future;
 use std::future::ready;
 use std::panic::resume_unwind;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::time::Duration;
 
 use async_nats::client::{DrainError, FlushErrorKind};
@@ -36,6 +36,7 @@ use ruststream::{OutgoingMessage, RawMessage};
 use tokio::runtime::Handle;
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::task::TaskTracker;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use crate::consumer::{self, NamedSettings};
 #[cfg(feature = "testing")]
@@ -81,17 +82,30 @@ impl NatsConnection {
         })
     }
 
-    /// Whether the broker has shut down.
-    pub(crate) fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+    /// A place among the dead letters a stop waits for, `None` once the broker has shut down.
+    pub(crate) fn admit_letter(&self) -> Option<TaskTrackerToken> {
+        // Counted before the flag is read: a stop sets the flag and then reads the count, so it
+        // waits for this letter or the letter sees the flag. The fences keep that order between
+        // the two threads.
+        let place = self.letters.token();
+        fence(Ordering::SeqCst);
+        (!self.closed.load(Ordering::Acquire)).then_some(place)
     }
 
-    /// Runs the sending of a dead letter on the runtime the broker connected on: the thread of
-    /// the handler that asked for it may end first.
-    pub(crate) fn spawn_letter(&self, letter: impl Future<Output = ()> + Send + 'static) {
+    /// Runs the sending of a dead letter, which holds its `place` until it ends, on the runtime
+    /// the broker connected on: the thread of the handler that asked for it may end first.
+    pub(crate) fn spawn_letter(
+        &self,
+        place: TaskTrackerToken,
+        letter: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let letter = async move {
+            letter.await;
+            drop(place);
+        };
         match &self.runtime {
-            Some(runtime) => self.letters.spawn_on(letter, runtime),
-            None => self.letters.spawn(letter),
+            Some(runtime) => runtime.spawn(letter),
+            None => tokio::spawn(letter),
         };
     }
 
@@ -686,8 +700,10 @@ impl ConnectedBroker for ConnectedNatsBroker {
         // Marked closed before the flush: a publisher aliasing the connection must not slip a
         // message into a connection that is already going away.
         connection.closed.store(true, Ordering::Release);
-        // Why a second wait: a settlement reads the flag and then starts its letter, so one may
-        // have started after the first wait ended and before the flag was set.
+        // Pairs with the fence in `admit_letter`.
+        fence(Ordering::SeqCst);
+        // Why a second wait: a settlement may have been given its place after the first wait ended
+        // and before the flag was set.
         let unsent = match timeout_at(letters_by, connection.letters.wait()).await {
             Ok(()) => 0,
             Err(_) => connection.letters.len(),

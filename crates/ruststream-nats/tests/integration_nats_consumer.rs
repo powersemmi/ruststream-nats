@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::num::NonZeroU32;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -1129,5 +1130,77 @@ async fn a_named_consumer_that_is_not_durable_becomes_durable() {
     let mut writes = writes_to(&fx).await;
     drop(start().await.expect("the second start failed"));
     assert_eq!(changes_among(&mut writes), 0, "it was written again");
+    fx.teardown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_named_delivery_limit_reaches_the_consumer_and_an_unnamed_one_is_left() {
+    let Some(fx) = JetStreamFixture::open("consumer", "maxdeliver").await else {
+        return;
+    };
+    let limit = |name: &'static str| {
+        let fx = &fx;
+        async move {
+            consumer_info(&fx.connected, &fx.stream, name)
+                .await
+                .config
+                .max_deliver
+        }
+    };
+    let start = |name: &str, max_deliver: Option<NonZeroU32>| {
+        let subject = fx.consumer("maxdeliver").durable(name);
+        let subject = match max_deliver {
+            Some(max) => subject.max_deliver(max),
+            None => subject,
+        };
+        fx.connected.subscribe_with(subject)
+    };
+
+    drop(
+        start("it-named", Some(nonzero!(3u32)))
+            .await
+            .expect("start"),
+    );
+    assert_eq!(limit("it-named").await, 3);
+    drop(start("it-unnamed", None).await.expect("start"));
+    assert_eq!(limit("it-unnamed").await, -1);
+
+    // A consumer that exists keeps its limit until the service names another one.
+    let mut writes = writes_to(&fx).await;
+    drop(start("it-named", None).await.expect("start"));
+    drop(
+        start("it-named", Some(nonzero!(3u32)))
+            .await
+            .expect("start"),
+    );
+    assert_eq!(changes_among(&mut writes), 0, "nothing differs");
+    assert_eq!(limit("it-named").await, 3);
+    drop(
+        start("it-named", Some(nonzero!(4u32)))
+            .await
+            .expect("start"),
+    );
+    assert_eq!(limit("it-named").await, 4);
+
+    // Somebody else's consumer differs from what the crate would create, so it is read and
+    // compared. The limit it already has is not written again.
+    operators_consumer(
+        &fx,
+        pull::Config {
+            durable_name: Some("it-ops".to_owned()),
+            description: Some("made by ops".to_owned()),
+            filter_subject: fx.subject("maxdeliver"),
+            max_deliver: 5,
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut writes = writes_to(&fx).await;
+    drop(start("it-ops", Some(nonzero!(5u32))).await.expect("start"));
+    drop(start("it-ops", None).await.expect("start"));
+    assert_eq!(changes_among(&mut writes), 0, "nothing differs");
+    drop(start("it-ops", Some(nonzero!(6u32))).await.expect("start"));
+    assert_eq!(changes_among(&mut writes), 1, "the named limit is written");
+    assert_eq!(limit("it-ops").await, 6);
     fx.teardown().await;
 }

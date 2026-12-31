@@ -15,7 +15,7 @@
 //! and leaves the mount site to name where a copy goes.
 
 use std::future::{Future, ready};
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::time::Duration;
 
 pub use async_nats::jetstream::consumer::DeliverPolicy;
@@ -540,6 +540,7 @@ pub struct JetStreamSubject {
     filter_subject: Option<String>,
     ack_wait: Option<NonZeroDuration>,
     max_ack_pending: Option<i64>,
+    max_deliver: Option<NonZeroU32>,
     deliver_policy: Option<DeliverPolicy>,
     pull_expires: Option<NonZeroDuration>,
 }
@@ -557,6 +558,7 @@ impl JetStreamSubject {
             filter_subject: None,
             ack_wait: None,
             max_ack_pending: None,
+            max_deliver: None,
             deliver_policy: None,
             pull_expires: None,
         }
@@ -585,6 +587,42 @@ impl JetStreamSubject {
     /// Soft cap on in-flight unacked deliveries. A new consumer gets 1024 when this is not named.
     pub const fn max_ack_pending(mut self, max: i64) -> Self {
         self.max_ack_pending = Some(max);
+        self
+    }
+
+    /// How many times the server delivers a message of this consumer before it stops. A service
+    /// that does not name it keeps what the consumer has; a new consumer then has no limit.
+    ///
+    /// The server counts every delivery, also of a message read ahead of a handler that never ran,
+    /// so a limit close to one can leave healthy messages undelivered after crashes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ruststream::nonzero;
+    /// use ruststream_nats::JetStreamSubject;
+    /// use ruststream_nats::prelude::*;
+    /// # #[cfg(feature = "json")]
+    /// # {
+    /// # #[derive(serde::Deserialize)]
+    /// # struct Order {
+    /// #     id: u64,
+    /// # }
+    ///
+    /// #[subscriber(JetStreamSubject::new("orders.*", "ORDERS")
+    ///     .durable("orders-svc")
+    ///     .max_deliver(nonzero!(5u32)))]
+    /// async fn handle(order: &Order) -> HandlerOutcome {
+    ///     let _ = order.id;
+    ///     HandlerOutcome::ack()
+    /// }
+    ///
+    /// let app = RustStream::new(AppInfo::new("orders", "0.1.0"))
+    ///     .with_broker(NatsBroker::new("nats://localhost:4222"), |b| b.include(handle));
+    /// # }
+    /// ```
+    pub const fn max_deliver(mut self, max: NonZeroU32) -> Self {
+        self.max_deliver = Some(max);
         self
     }
 
@@ -632,6 +670,7 @@ impl JetStreamSubject {
             filter_subject: self.consumer_filter(),
             ack_wait_seconds: self.ack_wait.map(|wait| wait.get().as_secs_f64()),
             max_ack_pending: self.max_ack_pending,
+            max_deliver: self.max_deliver,
             deliver_policy: self.deliver_policy.map(deliver_policy_name),
         };
         Binding::extension(JETSTREAM_EXTENSION, &body)
@@ -694,6 +733,8 @@ struct JetStreamChannel<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     max_ack_pending: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    max_deliver: Option<NonZeroU32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     deliver_policy: Option<&'static str>,
 }
 
@@ -706,6 +747,7 @@ impl Sealed for JetStreamSubject {
                 filter_subject: self.consumer_filter(),
                 ack_wait: self.ack_wait.map(NonZeroDuration::get),
                 max_ack_pending: self.max_ack_pending,
+                max_deliver: self.max_deliver,
                 deliver_policy: self.deliver_policy,
             },
             pull_expires: self.pull_expires.map(NonZeroDuration::get),
@@ -927,6 +969,7 @@ mod tests {
         assert_eq!(consumer.filter_subject, "orders.*");
         assert_eq!(consumer.ack_wait, None);
         assert_eq!(consumer.max_ack_pending, None);
+        assert_eq!(consumer.max_deliver, None);
         assert_eq!(consumer.deliver_policy, None);
         assert_eq!(pull_expires, None);
     }
@@ -983,6 +1026,7 @@ mod tests {
             .filter_subject("orders.created")
             .ack_wait(NonZeroDuration::from_secs(nonzero!(5)))
             .max_ack_pending(64)
+            .max_deliver(nonzero!(3u32))
             .deliver_policy(DeliverPolicy::New)
             .pull_expires(NonZeroDuration::from_millis(nonzero!(250)));
         let SubscriptionPlan::JetStream {
@@ -997,6 +1041,7 @@ mod tests {
         assert_eq!(named.filter_subject, "orders.created");
         assert_eq!(named.ack_wait, Some(Duration::from_secs(5)));
         assert_eq!(named.max_ack_pending, Some(64));
+        assert_eq!(named.max_deliver, Some(nonzero!(3u32)));
         assert_eq!(named.deliver_policy, Some(DeliverPolicy::New));
         assert_eq!(pull_expires, Some(Duration::from_millis(250)));
     }

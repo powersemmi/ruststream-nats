@@ -187,7 +187,7 @@ fn delivered(message: Message, jetstream: &JetStream, rule: Option<&Arc<Rule>>) 
         message,
         context: jetstream.clone(),
     };
-    jetstream_message(delivery, rule.cloned())
+    jetstream_message(delivery, rule)
 }
 
 impl<Fetch, Fetching, Answers, Ask, Asking> BatchStream<Vec<NatsMessage>>

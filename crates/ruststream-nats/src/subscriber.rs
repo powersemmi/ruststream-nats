@@ -263,7 +263,7 @@ fn core_message(msg: async_nats::Message) -> NatsMessage {
     NatsMessage::Core(Box::new(CoreMessage::new(msg)))
 }
 
-fn jetstream_message(msg: async_nats::jetstream::Message, rule: Option<Arc<Rule>>) -> NatsMessage {
+fn jetstream_message(msg: async_nats::jetstream::Message, rule: Option<&Arc<Rule>>) -> NatsMessage {
     NatsMessage::JetStream(Box::new(JetStreamMessage::new(msg, rule)))
 }
 
@@ -282,7 +282,7 @@ impl Subscriber for NatsSubscriber {
                 let JetStreamKind { inner, rule, .. } = &mut **js;
                 let stream =
                     poll_fn(move |cx| inner.as_mut().poll_next(cx)).map(|item| match item {
-                        Ok(msg) => Ok(jetstream_message(msg, rule.clone())),
+                        Ok(msg) => Ok(jetstream_message(msg, rule.as_ref())),
                         Err(err) => {
                             warn!(target: "ruststream::nats", error = %err, "jetstream fetch error");
                             Err(NatsError::JetStream(Box::new(err)))

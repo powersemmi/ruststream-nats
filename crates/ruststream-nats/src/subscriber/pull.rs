@@ -15,8 +15,8 @@ use pin_project_lite::pin_project;
 use thiserror::Error;
 use tokio::time::{Instant, Sleep, sleep_until};
 
-/// How long past a pull's `expires` silence ends it: the server answers an expired pull, so this
-/// is for a server that does not answer at all.
+/// How long past a subscription's `pull_expires` silence ends a pull: the server answers an expired
+/// pull, so this is for a server that does not answer at all.
 const GRACE: Duration = Duration::from_secs(5);
 
 /// A status that ends a pull the server has refused or cut short.
@@ -29,7 +29,7 @@ pub(super) struct PullError {
 
 pin_project! {
     /// The answers to one pull request, ending once as many messages as it asked for have come,
-    /// the server says there are no more, or nothing has come for `expires` and [`GRACE`].
+    /// the server says there are no more, or nothing has come for `pull_expires` and [`GRACE`].
     pub(super) struct Pull<Answers> {
         answers: Answers,
         asked: usize,
@@ -48,17 +48,19 @@ pin_project! {
 }
 
 /// Sends a pull request for at most `batch` messages that the server holds for `expires`, and
-/// returns its answers.
+/// returns its answers. `pull_expires` is what the subscription waits for at most: a message on its
+/// way over a slow link takes as long whatever this pull's own `expires` is.
 pub(super) async fn open(
     consumer: &PullConsumer,
     client: &Client,
     batch: usize,
     expires: Duration,
+    pull_expires: Duration,
 ) -> Result<Pull<Subscriber>, BatchError> {
     let inbox = Subject::from(client.new_inbox());
     let answers = client.subscribe(inbox.clone()).await?;
     // Made before the request is sent, so its age is never short of what the server counts.
-    let pull = Pull::new(answers, batch, expires);
+    let pull = Pull::new(answers, batch, expires, pull_expires);
     let request = BatchConfig {
         batch,
         expires: Some(expires),
@@ -70,13 +72,18 @@ pub(super) async fn open(
 }
 
 impl<Answers> Pull<Answers> {
-    pub(super) fn new(answers: Answers, batch: usize, expires: Duration) -> Self {
+    pub(super) fn new(
+        answers: Answers,
+        batch: usize,
+        expires: Duration,
+        pull_expires: Duration,
+    ) -> Self {
         Self {
             answers,
             asked: batch,
             due: batch,
             expires,
-            quiet: expires.saturating_add(GRACE),
+            quiet: pull_expires.saturating_add(GRACE),
             requested: Instant::now(),
             heard: false,
             silence: None,
@@ -191,7 +198,10 @@ mod tests {
         Pin<Box<Pull<impl Stream<Item = Message> + Unpin>>>,
     ) {
         let (server, answers) = unbounded();
-        (server, Box::pin(Pull::new(answers, batch, EXPIRES)))
+        (
+            server,
+            Box::pin(Pull::new(answers, batch, EXPIRES, EXPIRES)),
+        )
     }
 
     fn send(server: &UnboundedSender<Message>, answer: Message) {
@@ -243,6 +253,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_pull_never_answered_ends_after_expires_and_the_grace() {
         let (_server, mut pull) = pull(5);
+        let started = Instant::now();
+
+        assert!(pull.next().await.is_none());
+        assert_eq!(started.elapsed(), Duration::from_secs(6));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_short_pull_is_silent_for_as_long_as_a_whole_one() {
+        let (_server, answers) = unbounded();
+        let short = Duration::from_millis(10);
+        let mut pull = Box::pin(Pull::new(answers, 5, short, EXPIRES));
         let started = Instant::now();
 
         assert!(pull.next().await.is_none());

@@ -600,7 +600,7 @@ impl JetStreamSubject {
     /// server has nothing more to give, also when `max_ack_pending` is what stops it. A batch that
     /// waited on an empty queue while a burst reached `max_ack_pending` is handed over when this
     /// runs out. Where the server does not say that a pull is over, the batch ends once nothing has
-    /// come for 5 seconds past the pull's expiry.
+    /// come for this long and 5 seconds more.
     /// Defaults to 5 seconds, or to the consumer's `max_expires` where that is less; a value named
     /// here above `max_expires` fails the first batch read and ends the batch stream. Has no
     /// effect on the per-message [`Subscriber::stream`](ruststream::Subscriber::stream) path.

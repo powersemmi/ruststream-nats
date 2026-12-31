@@ -465,7 +465,7 @@ mod tests {
                 });
             }
             sent.borrow_mut().push((max, at_most, server));
-            done(Ok(Pull::new(answers, max, expires)))
+            done(Ok(Pull::new(answers, max, expires, EXPIRES)))
         }
     }
 

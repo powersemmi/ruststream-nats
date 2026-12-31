@@ -22,7 +22,7 @@ An empty batch waits for a message for [`pull_expires`](api:ruststream_nats::Jet
 The server ends such a fetch at once when the pulls of other replicas already wait for all that is pending; the next one is sent 100 ms later.
 A subscription that finds nothing may ask the server about its consumer, at most once in `pull_expires`, to learn whether the queue is empty.
 The question takes the right to publish to `$JS.API.CONSUMER.INFO.<stream>.<consumer>`; without it batches still come, and the subscription logs one warning.
-Where the server does not say that a pull is over, the batch ends once nothing has come for 5 seconds past the pull's expiry.
+Where the server does not say that a pull is over, the batch ends once nothing has come for `pull_expires` and 5 seconds more.
 `pull_expires` takes a [`NonZeroDuration`](api:ruststream_nats::NonZeroDuration), because a fetch that expires at once would spin.
 A consumer's `max_batch` below `n` makes one batch out of several pulls: it is handed over at `n`, when nothing is left, or after the pull during which `pull_expires` passed since the first one.
 A batch never holds more than the consumer's `max_ack_pending`, even where `n` is larger.

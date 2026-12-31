@@ -35,6 +35,9 @@ A publisher taken earlier keeps pointing at the connection, and a publish throug
 The refusal hands the unsent message back, so a caller can send it elsewhere.
 It never sends into a connection that is going away.
 
+A clean shutdown returns once the client takes nothing more.
+Settling a JetStream delivery kept past it returns [`AckError::Broker`](api:ruststream::AckError::Broker), and the server delivers that message again under the consumer's own settings.
+
 A tool that drives the broker by hand receives a [`ClosedNatsBroker`](api:ruststream_nats::ClosedNatsBroker) from the shutdown.
 It carries what the connection did over its life: [`messages_sent`](api:ruststream_nats::ClosedNatsBroker::messages_sent), [`messages_received`](api:ruststream_nats::ClosedNatsBroker::messages_received) and [`connects`](api:ruststream_nats::ClosedNatsBroker::connects), reconnects included.
 

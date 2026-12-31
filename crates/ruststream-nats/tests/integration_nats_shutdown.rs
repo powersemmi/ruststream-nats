@@ -1,8 +1,8 @@
 //! What a graceful stop owes the messages sent just before it, over a link the test controls.
 //!
 //! The client queues a publish, an acknowledgement and a drain for its connection task, so only
-//! the server can say that a stopping service's last messages arrived. Skipped unless
-//! `NATS_TEST_URL` is set.
+//! the server can say that a stopping service's last messages arrived, and a stop that returned
+//! owes an error to whatever is sent afterwards. Skipped unless `NATS_TEST_URL` is set.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,22 +10,30 @@ use std::time::{Duration, Instant};
 use async_nats::{ConnectOptions, Event};
 use futures::{FutureExt, StreamExt};
 use ruststream::runtime::PublishExt;
-use ruststream::{Broker, ConnectedBroker};
-use ruststream_nats::{ConnectedNatsBroker, NatsBroker, NatsError, NatsPublish};
+use ruststream::{Broker, ConnectedBroker, Settle, Subscriber};
+use ruststream_nats::{
+    ConnectedNatsBroker, JetStreamPublish, NatsBroker, NatsError, NatsMessage, NatsPublish,
+    NatsRequest,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+use crate::fixtures::{JetStreamFixture, consumer_info, next_delivery};
 use crate::live;
-use crate::raw::raw;
+use crate::raw::{raw, request};
 
 const WAIT: Duration = Duration::from_secs(10);
 /// The client's request timeout in the tests of a stop that ends by its bound.
 const BOUND: Duration = Duration::from_millis(500);
 /// Far under the client's default request timeout of ten seconds.
 const PROMPT: Duration = Duration::from_secs(5);
+/// How many stops, and how many unsettled deliveries each holds, in the test of late
+/// acknowledgements.
+const STOPS: usize = 50;
+const HELD: usize = 100;
 /// The subject a stop asks the server to confirm on.
 const CONFIRMATION: &[u8] = b"$JS.API.INFO";
 
@@ -310,6 +318,7 @@ async fn a_stop_over_a_silent_link_ends_within_its_bound() {
 
     tap.set(Upstream::Held);
     publish_last(&connected, "shutdown.silent").await;
+    let client = connected.client();
     let began = Instant::now();
     let mut stop = std::pin::pin!(connected.shutdown());
     assert!(stop.as_mut().now_or_never().is_none(), "the stop waits");
@@ -319,6 +328,11 @@ async fn a_stop_over_a_silent_link_ends_within_its_bound() {
         .await
         .expect("the bound ends the stop")
         .expect("written to the connection");
+    let late = client.publish("shutdown.silent", "late".into()).await;
+    assert!(
+        late.is_err(),
+        "a publish after the stop was taken for sending"
+    );
     // A request timeout shorter than the wait for the answer bounds the whole stop.
     let took = began.elapsed();
     assert!(
@@ -421,4 +435,169 @@ async fn a_stop_with_an_endless_request_timeout_succeeds() {
         .await
         .expect("the stop ends")
         .expect("a clean stop");
+}
+
+/// Subscribes a durable consumer of its own on `leaf` and takes `count` deliveries, unsettled.
+async fn held(
+    connected: &ConnectedNatsBroker,
+    fixture: &JetStreamFixture,
+    leaf: &str,
+    count: usize,
+) -> Vec<NatsMessage> {
+    for _ in 0..count {
+        fixture.publish(leaf, b"held").await;
+    }
+    let mut subscriber = connected
+        .subscribe_with(fixture.consumer(leaf).durable(leaf))
+        .await
+        .expect("consumer create failed");
+    let mut stream = std::pin::pin!(subscriber.stream());
+    let mut deliveries = Vec::with_capacity(count);
+    for _ in 0..count {
+        deliveries.push(next_delivery(&mut stream, WAIT).await);
+    }
+    deliveries
+}
+
+async fn connect(url: &str) -> ConnectedNatsBroker {
+    NatsBroker::new(url).connect().await.expect("connect")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delivery_kept_past_the_stop_cannot_be_acknowledged() {
+    let Some(url) = live::url("NATS_TEST_URL") else {
+        return;
+    };
+    let Some(fixture) = JetStreamFixture::open("shutdown", "late_ack").await else {
+        return;
+    };
+
+    let mut accepted_per_stop = Vec::with_capacity(STOPS);
+    for stop in 0..STOPS {
+        let connected = connect(&url).await;
+        let deliveries = held(&connected, &fixture, &format!("stop-{stop}"), HELD).await;
+        let publisher = connected.publisher(NatsPublish);
+        let stored = connected.publisher(JetStreamPublish::default());
+
+        connected.shutdown().await.expect("a clean stop");
+        let mut accepted = 0;
+        for delivery in deliveries {
+            accepted += usize::from(delivery.ack().await.is_ok());
+        }
+        accepted_per_stop.push(accepted);
+
+        for late in [
+            publisher
+                .message(&raw(b"late"))
+                .to(fixture.subject("late"))
+                .publish()
+                .await,
+            stored
+                .message(&raw(b"late"))
+                .to(fixture.subject("late"))
+                .publish()
+                .await,
+        ] {
+            assert!(late.is_err(), "a publisher of a stopped broker accepted");
+        }
+    }
+
+    // An accepted acknowledgement the server never applies leaves its delivery pending.
+    let accepted: usize = accepted_per_stop.iter().sum();
+    let patience = Instant::now() + Duration::from_secs(1);
+    let lost = loop {
+        let mut lost = 0;
+        for (stop, accepted) in accepted_per_stop.iter().enumerate() {
+            let durable = format!("stop-{stop}");
+            let info = consumer_info(&fixture.connected, &fixture.stream, &durable).await;
+            lost += accepted.saturating_sub(HELD - info.num_ack_pending);
+        }
+        if lost == 0 || Instant::now() > patience {
+            break lost;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    fixture.teardown().await;
+    assert_eq!(
+        accepted, 0,
+        "over {STOPS} stops, {accepted} late acknowledgements were accepted and {lost} of them \
+         never reached the server"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_handle_of_a_stopped_broker_answers_an_error() {
+    let Some(url) = live::url("NATS_TEST_URL") else {
+        return;
+    };
+    let Some(fixture) = JetStreamFixture::open("shutdown", "handles").await else {
+        return;
+    };
+    let connected = connect(&url).await;
+    let mut deliveries = held(&connected, &fixture, "kept", 4).await.into_iter();
+    let publisher = connected.publisher(NatsPublish);
+    let stored = connected.publisher(JetStreamPublish::default());
+    let requester = connected.publisher(NatsRequest);
+    let client = connected.client();
+    let context = connected.jetstream();
+    let subject = fixture.subject("late");
+
+    connected.shutdown().await.expect("a clean stop");
+
+    let mut next = || deliveries.next().expect("held");
+    let answers = [
+        ("ack", next().ack().await.is_err()),
+        ("nack(true)", next().nack(true).await.is_err()),
+        ("nack(false)", next().nack(false).await.is_err()),
+        ("nack_after", next().nack_after(BOUND).await.is_err()),
+        (
+            "NatsPublish",
+            publisher
+                .message(&raw(b"late"))
+                .to(subject.clone())
+                .publish()
+                .await
+                .is_err(),
+        ),
+        (
+            "JetStreamPublish",
+            stored
+                .message(&raw(b"late"))
+                .to(subject.clone())
+                .publish()
+                .await
+                .is_err(),
+        ),
+        (
+            "NatsRequest",
+            requester
+                .message(&request(b"late"))
+                .to(subject.clone())
+                .request()
+                .await
+                .is_err(),
+        ),
+        (
+            "client()",
+            client
+                .publish(subject.clone(), "late".into())
+                .await
+                .is_err(),
+        ),
+        (
+            "jetstream()",
+            context
+                .publish(subject.clone(), "late".into())
+                .await
+                .is_err(),
+        ),
+    ];
+    fixture.teardown().await;
+
+    let accepted: Vec<&str> = answers
+        .iter()
+        .filter(|(_, refused)| !refused)
+        .map(|(handle, _)| *handle)
+        .collect();
+    assert!(accepted.is_empty(), "accepted after the stop: {accepted:?}");
 }

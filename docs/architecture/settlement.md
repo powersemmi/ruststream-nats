@@ -27,18 +27,18 @@ export const table = {
 };
 
 export const retries = {
-  "title": "A retry on NATS: the attempt cap decides between bringing the message back and the dead-letter subject",
+  "title": "A retry on NATS: the cap decides between bringing the message back and the dead-letter subject",
   "text": "The diagram as text",
   "delivery": ["A delivery", "JetStream counts its deliveries; Core carries a header"],
   "outcome": ["The handler returns", "retry_after(delay), or retry() under a declaration"],
-  "cap": ["max_attempts: is this attempt below the cap?"],
+  "cap": ["max_attempts, max_deliver: below the cap?"],
   "below": "Below the cap",
   "nak": ["JetStream:", "-NAK with the delay,", "the server holds it"],
   "copy": ["Core subject:", "a copy published", "to the subject"],
   "named": ["Core pattern:", "a copy to the subject", "the mount site names"],
   "atCap": "At the cap",
-  "deadLetter": ["Dead-letter subject:", "the delivery", "published as it", "arrived"],
-  "terminated": ["No dead letter:", "+TERM on JetStream,", "nothing more", "on Core"],
+  "deadLetter": ["Dead-letter subject:", "the delivery,", "with its payload", "and headers"],
+  "terminated": ["No dead letter:", "+TERM or -NAK", "on JetStream,", "nothing on Core"],
   "lost": ["A Core copy waits for its delay inside the process:", "a process that exits before the timer fires loses it"],
   "handled": "handled",
   "retries": "a retry",
@@ -57,7 +57,7 @@ A JetStream delivery settles on the server. The answer goes to the delivery's ac
 subject, and the consumer acts on it as [Consumers](nats/consumers.md) draws. A `retry_after` puts
 the delay into the negative acknowledgement itself. The server holds the message and delivers it
 again on the same consumer, with the same stream sequence and a `delivered` count one higher.
-Nothing is published, and no copy is made.
+Nothing is published, and no copy is made. A retry of a spent delivery does not come back: [Retries](#retries) says where it goes.
 
 A Core delivery has nothing to settle. `ack`, `retry` and `drop` report `AckError::Unsupported`,
 which the runtime logs. The server keeps nothing to deliver again, and the runtime brings a message
@@ -77,9 +77,11 @@ back only as a copy it publishes. That is
 
 The cap is declared at the mount site with
 [`max_attempts`](api:ruststream::runtime::RouterWith::max_attempts), and the first delivery counts
-as one. On JetStream the count is the server's own `delivered`, so a delivery that ran past
-`ack_wait` counts too. On Core the runtime counts the copies it published, in the copy's
-`x-ruststream-retry-count` header.
+as one. A JetStream consumer also stops at its own
+[`max_deliver`](../components/settlement/max-deliver.md), named on the descriptor or set by an
+operator, and the smaller of the two spends a delivery. On JetStream the count is the server's own
+`delivered`, so a delivery that ran past `ack_wait` counts too. On Core the runtime counts the
+copies it published, in the copy's `x-ruststream-retry-count` header.
 
 Below the cap, each model brings the message back its own way. JetStream redelivers it from the
 stream. On Core the runtime publishes a copy to the address the descriptor reports. A
@@ -89,12 +91,11 @@ publishes to none, so its registration [names the subject](../components/settlem
 a copy goes to, or the app refuses to start.
 
 At the cap, the delivery goes to the [dead-letter subject](../components/settlement/dead-letters.md)
-as it arrived, payload and headers unchanged. With no dead-letter subject declared, a JetStream
-delivery is terminated with `+TERM`, and a Core one is let go.
+with its payload and headers. On Core the runtime publishes it. On JetStream the crate publishes it,
+waits for the stream that stores the subject to confirm it, and only then acknowledges the original.
+With no dead-letter subject declared, `max_attempts` terminates a JetStream delivery with `+TERM`.
+The server's limit alone leaves the message in the stream, and the server reports its
+`MAX_DELIVERIES` advisory. A Core delivery is let go.
 
-A consumer the crate creates leaves `max_deliver` unset, because JetStream has no
-place to send a message that ran out of deliveries. The runtime's path covers both models.
-
-A consumer made apart from the service keeps its own `max_deliver`. Where that is below
-`max_attempts`, the server stops first, and the message is neither retried nor sent to the dead
-letter. Set `max_deliver` no lower than `max_attempts`, or leave it unlimited.
+A consumer with a limit names a dead letter. A dead letter with no limit anywhere takes the first
+`retry()` at once, and a `retry_after` comes back without end.

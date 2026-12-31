@@ -15,6 +15,7 @@ It connects the broker through its ordinary connect, so [startup](../broker/star
 The body is the one an in-process test runs; only the start call differs.
 A publish, `settle` and `advance` wait on the real clock until every subscription has handled what was published to it.
 The wait lasts ten seconds at most, and [`start_live_within`](api:ruststream::testing::TestApp::start_live_within) sets another bound.
+It does not cover the dead letter, the message the crate publishes for a spent JetStream delivery: the [testing guide](../../guides/testing.md#a-dead-letter-on-a-server) waits for it.
 
 The live mode is for what the in-process mode leaves to the server: a stream's own subject list and limits, a stream the server lacks failing startup, `max_ack_pending`, authentication and TLS, and the timing of the connect.
 A stream is the server's state, and the server keeps what earlier runs left in it.

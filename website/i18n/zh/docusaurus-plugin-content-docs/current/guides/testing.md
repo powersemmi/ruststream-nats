@@ -85,7 +85,7 @@ import TabItem from '@theme/TabItem';
 测试在暂停的时钟上启动，[`advance`](api:ruststream::testing::TestApp::advance) 让时钟前进。
 一分钟的 `HOLD` 不花费任何时间。
 消费者像服务器一样扣留这笔付款，并在延迟结束时再次投递它。
-第三次投递是挂载点允许的最后一次，所以这笔付款按到达时的样子进入 `card.review`。
+第三次投递是挂载点允许的最后一次，所以这笔付款连同原载荷进入 `card.review`。
 每次被暂缓的投递都记录为 `Outcome::Nack`。
 
 ## 进程内 NATS 模拟了什么 {/* #what-the-in-process-nats-models */}
@@ -97,6 +97,7 @@ import TabItem from '@theme/TabItem';
 - 流维护序号、自己的去重窗口，以及发布所声明的预期条件。
 - 消费者从投递策略指定的位置开始，并带有 [JetStream 上下文](../components/context/index.md)的元数据。
 - 确认、带或不带延迟的否定确认以及终止，都与服务器上的行为一致；未结算的投递在 `ack_wait` 之后回来。
+- 消费者在自己的 [`max_deliver`](../components/settlement/max-deliver.md) 处停止，耗尽投递的死信照常发布，`settle` 能看到它。
 - 请求到达应用的响应方，无人读取的请求立即得到 "no responders"。
 
 客户端或服务器拒绝的东西，它同样拒绝：带空白字符的 subject、没有 NATS 形式的消息头、超过 1 MiB 的消息、没有任何流接收的 JetStream 发布。
@@ -130,3 +131,25 @@ import TabItem from '@theme/TabItem';
 cargo test
 NATS_TEST_URL=nats://localhost:4222 cargo test -- --test-threads=1
 ```
+
+## 服务器上的死信 {/* #a-dead-letter-on-a-server */}
+
+实时模式的 `TestApp` 看不到 crate 为耗尽的 JetStream 投递发布的死信。
+因此 `publish` 和 `settle` 不会等待它，测试用 [`on_call`](api:ruststream::runtime::testing::SubscriberAssertions::on_call) 等待死信 subject 的处理器被调用。
+断言放在等待之后：钩子里失败的断言只会表现为等待超时。
+在进程内模式下，`settle` 能看到死信，这些都不需要。
+
+<Tabs groupId="api">
+<TabItem value="macros" label="宏">
+
+```rust title="src/main.rs" reference="examples/nats_settlement_max_deliver.rs#live"
+```
+
+</TabItem>
+<TabItem value="manual" label="手写">
+
+```rust title="src/main.rs" reference="examples/manual/nats_settlement_max_deliver.rs#live"
+```
+
+</TabItem>
+</Tabs>

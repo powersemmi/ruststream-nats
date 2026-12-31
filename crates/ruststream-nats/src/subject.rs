@@ -602,7 +602,8 @@ impl JetStreamSubject {
     ///
     /// A retry of the last delivery goes to the registration's `dead_letter`: the crate publishes
     /// it, waits for the stream to confirm it, and only then acknowledges the original. Without a
-    /// dead letter the original is refused and stays in the stream.
+    /// dead letter the server's limit alone leaves the original in the stream, and
+    /// `max_attempts` terminates it.
     ///
     /// Where a dead letter is declared and neither this limit, the consumer's nor `max_attempts`
     /// is set, `retry()` sends the message to the dead letter at once, and a delayed retry comes

@@ -1,5 +1,5 @@
 ---
-sidebar_position: 6
+sidebar_position: 7
 title: out_retry
 description: "A pattern names no subject of its own, so out_retry(Publish).to(subject) says where its delayed copies go; without it the app refuses to start."
 ---
@@ -19,7 +19,8 @@ The service reports the gap at startup instead of losing every delayed message o
 `.to(subject)` names the subject; a publish transform that declares `Names` can choose one per delivery instead.
 A subject the pattern matches brings the copy back to the same handler.
 The [dead-letter subject](./dead-letters.md) stays outside the pattern, or the spent message comes back too.
-A [`CoreSubject`](../subscriptions/core-subject.md) and a [`JetStreamSubject`](../subscriptions/jetstream-subject.md) name their own destination, so they need no `out_retry`; on them the slot only changes the policy or adds a transform.
+A [`CoreSubject`](../subscriptions/core-subject.md) names its own destination, so it needs no `out_retry`; on it the slot changes the policy or adds a transform.
+`out_retry` belongs to Core subscriptions: a [`JetStreamSubject`](../subscriptions/jetstream-subject.md) mount does not compile with it, because the server redelivers and the crate publishes the dead letter.
 
 ## Example
 

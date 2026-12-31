@@ -17,6 +17,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::time::{Instant, sleep_until};
 
 use super::bus::{Bus, Group};
+use crate::consumer::NamedSettings;
+use crate::spent::Rule;
 
 /// Keeps one delivery counted in flight with the test harness until it drops.
 ///
@@ -109,6 +111,8 @@ pub(crate) struct ConsumerState {
     durable: bool,
     /// In nanoseconds: a later subscription of a durable may name another one.
     ack_wait: AtomicU64,
+    /// Zero is no limit.
+    max_deliver: AtomicU64,
 }
 
 impl ConsumerState {
@@ -119,11 +123,37 @@ impl ConsumerState {
             sequence: AtomicU64::new(0),
             durable,
             ack_wait: AtomicU64::new(nanos(ack_wait)),
+            max_deliver: AtomicU64::new(0),
         })
     }
 
-    pub(crate) fn set_ack_wait(&self, ack_wait: Duration) {
-        self.ack_wait.store(nanos(ack_wait), Ordering::Relaxed);
+    /// Takes the settings a subscription names; the rest stays as the consumer has it.
+    pub(crate) fn keep(&self, named: &NamedSettings<'_>) {
+        if let Some(ack_wait) = named.ack_wait {
+            self.ack_wait.store(nanos(ack_wait), Ordering::Relaxed);
+        }
+        if let Some(max) = named.max_deliver {
+            self.max_deliver
+                .store(u64::from(max.get()), Ordering::Relaxed);
+        }
+    }
+
+    /// The limit as a server's consumer configuration words it, `-1` for none.
+    pub(crate) fn max_deliver(&self) -> i64 {
+        match self.max_deliver.load(Ordering::Relaxed) {
+            0 => -1,
+            max => i64::try_from(max).unwrap_or(i64::MAX),
+        }
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether the consumer delivers a message handed over `delivered` times no more.
+    fn is_spent(&self, delivered: u64) -> bool {
+        let max = self.max_deliver.load(Ordering::Relaxed);
+        max != 0 && delivered >= max
     }
 
     fn ack_wait(&self) -> Duration {
@@ -149,6 +179,7 @@ pub(crate) struct Consumer {
     feed: Feed,
     requeue: DeliverySender,
     state: Arc<ConsumerState>,
+    rule: Option<Arc<Rule>>,
 }
 
 impl std::fmt::Debug for Consumer {
@@ -165,12 +196,19 @@ impl Consumer {
         feed: Feed,
         requeue: DeliverySender,
         state: Arc<ConsumerState>,
+        rule: Option<Arc<Rule>>,
     ) -> Self {
         Self {
             feed,
             requeue,
             state,
+            rule,
         }
+    }
+
+    /// What the subscription does with a spent delivery.
+    pub(crate) fn rule(&self) -> Option<Arc<Rule>> {
+        self.rule.clone()
     }
 
     /// The stream this consumer reads.
@@ -322,6 +360,9 @@ impl Redeliver {
     }
 
     fn now(self, message: async_nats::Message) {
+        if self.consumer.is_spent(self.delivered) {
+            return;
+        }
         Self::again(
             &self.bus,
             &self.requeue,
@@ -344,6 +385,9 @@ impl Redeliver {
             delivered,
             ..
         } = self;
+        if consumer.is_spent(delivered) {
+            return;
+        }
         if let Some(coordinator) = bus.coordinator() {
             let counter = coordinator.clone();
             coordinator.schedule_redelivery(delay, move || {

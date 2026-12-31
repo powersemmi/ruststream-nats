@@ -539,9 +539,6 @@ impl Bus {
                     );
                     named.filter_subject.clone_into(&mut durable.filter_subject);
                 }
-                if let Some(ack_wait) = named.ack_wait {
-                    durable.state.set_ack_wait(ack_wait);
-                }
                 (Arc::clone(&durable.state), true)
             } else {
                 let consumer = ConsumerState::new(spec.stream, name, true, ack_wait);
@@ -562,6 +559,7 @@ impl Bus {
                 false,
             )
         };
+        consumer.keep(&named);
         let stream = state.stream_mut(spec.stream);
         if !stream.filters.contains(&spec.filter) {
             stream.filters.push(spec.filter.clone());

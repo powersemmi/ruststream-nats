@@ -604,6 +604,10 @@ impl JetStreamSubject {
     /// it, waits for the stream to confirm it, and only then acknowledges the original. Without a
     /// dead letter the original is refused and stays in the stream.
     ///
+    /// Where a dead letter is declared and neither this limit, the consumer's nor `max_attempts`
+    /// is set, `retry()` sends the message to the dead letter at once, and a delayed retry comes
+    /// back without end.
+    ///
     /// # Examples
     ///
     /// ```

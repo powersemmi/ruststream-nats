@@ -79,6 +79,13 @@ handler!(same_stream, "MDSAME", HandlerOutcome::retry());
 handler!(other_stream, "MDOTHER", HandlerOutcome::retry());
 handler!(silent_beside, "MDSHARE", HandlerOutcome::retry());
 handler!(neighbour, "MDBESIDE", HandlerOutcome::ack());
+handler!(free_at_once, "MDFREE", HandlerOutcome::retry());
+handler!(
+    free_later,
+    "MDFREELATER",
+    HandlerOutcome::retry_after(Duration::from_millis(100))
+);
+handler!(free_silent, "MDFREESILENT", HandlerOutcome::retry());
 
 #[cfg(not(feature = "testing"))]
 #[subscriber(JetStreamSubject::new("MDQUIET.in", "MDQUIET")
@@ -845,6 +852,81 @@ async fn a_dead_subject_no_stream_stores_is_published_plainly() {
 
     one_dead_letter(&rig, 1, &mut dead).await;
     running.shutdown().await.expect("the service stops");
+    rig.close().await;
+}
+
+#[tokio::test]
+async fn a_dead_letter_nothing_bounds_takes_the_first_retry() {
+    let Some(rig) = Rig::open("MDFREE").await else {
+        return;
+    };
+    let (log, _guard) = Log::capture();
+    rig.stream(true).await;
+    let mut dead = rig.listen(rig.dead()).await;
+    let mut terminated = rig
+        .listen("$JS.EVENT.ADVISORY.CONSUMER.MSG_TERMINATED.MDFREE.svc".to_owned())
+        .await;
+    let running = start!(rig.url.clone(), |b| {
+        b.include(free_at_once).dead_letter("MDFREE.dead")
+    });
+    assert_eq!(log.lines("WARN", "nothing bounds the deliveries").len(), 1);
+    rig.publish(1).await;
+
+    one_dead_letter(&rig, 1, &mut dead).await;
+    quiet(&mut terminated).await;
+    assert_eq!(log.lines("WARN", "exhausted"), Vec::<String>::new());
+    running.shutdown().await.expect("the service stops");
+    rig.close().await;
+}
+
+#[tokio::test]
+async fn a_dead_letter_nothing_bounds_leaves_a_delayed_retry_alone() {
+    let Some(rig) = Rig::open("MDFREELATER").await else {
+        return;
+    };
+    rig.stream(true).await;
+    let mut dead = rig.listen(rig.dead()).await;
+    let running = start!(rig.url.clone(), |b| {
+        b.include(free_later).dead_letter("MDFREELATER.dead")
+    });
+    rig.publish(1).await;
+
+    until("the delayed retry keeps coming back", || async {
+        rig.info().await.delivered.consumer_sequence >= 3
+    })
+    .await;
+    quiet(&mut dead).await;
+    running.shutdown().await.expect("the service stops");
+    rig.close().await;
+}
+
+#[tokio::test]
+async fn an_unconfirmed_letter_nothing_bounds_is_sent_again() {
+    let Some(rig) = Rig::open("MDFREESILENT").await else {
+        return;
+    };
+    let (log, _guard) = Log::capture();
+    rig.stream(false).await;
+    rig.dead_stream(silent()).await;
+    rig.consumer(-1, Duration::from_secs(2)).await;
+    let running = RustStream::new(AppInfo::new("max-deliver", "0.1.0"))
+        .with_broker(impatient(&rig.url, Duration::from_secs(1)), |b| {
+            b.include(free_silent).dead_letter("MDFREESILENT.dead")
+        })
+        .start()
+        .await
+        .expect("the service starts");
+    rig.publish(1).await;
+
+    until("the letter is sent again", || async {
+        rig.stored_dead("DEAD").await >= 2
+    })
+    .await;
+    assert_ne!(log.lines("WARN", "it comes back"), Vec::<String>::new());
+    assert_eq!(log.lines("ERROR", "MDFREESILENT"), Vec::<String>::new());
+    assert_eq!(rig.info().await.ack_floor.stream_sequence, 0);
+    // The letters go on for as long as the message does, so the stop may find one under way.
+    drop(running.shutdown().await);
     rig.close().await;
 }
 

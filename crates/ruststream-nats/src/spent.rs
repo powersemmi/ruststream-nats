@@ -73,7 +73,7 @@ struct Server {
 pub(crate) enum Verdict {
     /// The delivery has retries left.
     Retry,
-    /// Spent, and a dead letter is declared.
+    /// The delivery goes to the declared dead letter.
     Letter,
     /// `max_attempts` is spent and there is no dead letter.
     Term,
@@ -158,27 +158,35 @@ impl Rule {
         if server_limit.is_none() && max_attempts.is_none() && letter.is_none() {
             return None;
         }
-        // Why not a refusal: an administrator may lift the limit of a running consumer, and the
-        // service has to start on it. Its messages are redelivered, none is lost.
-        if let Some(letter) = &letter
-            && server_limit.is_none()
-            && max_attempts.is_none()
+        let rule = Self {
+            subscription: subscription.into(),
+            max_attempts,
+            server_limit,
+            letter,
+        };
+        // Why not a refusal: the declaration has a meaning without a limit, a dead letter on the
+        // first `retry()`. An administrator may also lift the limit of a running consumer, and
+        // the service has to start on it.
+        if rule.takes_first_retry()
+            && let Some(letter) = &rule.letter
         {
             warn!(
                 target: "ruststream::nats",
                 subscription,
                 consumer,
                 dead_letter = %letter.destination,
-                "a dead letter is declared and nothing bounds the deliveries, so none is ever \
-                 sent; set max_deliver on the subscription or the consumer, or max_attempts",
+                "a dead letter is declared and nothing bounds the deliveries, so retry() sends \
+                 the message to it at once and a delayed retry never ends; name max_deliver on \
+                 the subscription or the consumer, or max_attempts, to bound it",
             );
         }
-        Some(Arc::new(Self {
-            subscription: subscription.into(),
-            max_attempts,
-            server_limit,
-            letter,
-        }))
+        Some(Arc::new(rule))
+    }
+
+    /// Whether a dead letter is declared and neither the registration nor the server bounds the
+    /// deliveries. A retry at once would then come back for ever, so it takes the dead letter.
+    pub(crate) fn takes_first_retry(&self) -> bool {
+        self.letter.is_some() && self.max_attempts.is_none() && self.server_limit.is_none()
     }
 
     /// What a retry of the delivery numbered `delivered` comes to.

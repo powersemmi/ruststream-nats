@@ -32,4 +32,4 @@ export const words = {
 
 跨进程时，由服务器分担工作。[队列组](../components/subscriptions/queue-group.md)把每条 Core 消息交给一个成员，顺序由服务器决定。绑定同一个[持久化](../components/subscriptions/durable.md)消费者的订阅轮流取得每条 JetStream 消息。[`max_ack_pending`](../components/subscriptions/max-ack-pending.md) 限制一个消费者在它的所有成员中同时等待应答的消息数。
 
-[批处理器](../components/subscriptions/batches.md)最多接收挂载点指定的大小。在 JetStream 上，一个批就是一次拉取（受消费者的 `max_batch` 限制时为多次），拉取带走消费者现有的消息，`pull_expires` 决定没有消息可取的拉取等待多久。在 Core 上，批在客户端组装，达到该大小或第一条消息之后 10 毫秒时结束。
+[批处理器](../components/subscriptions/batches.md)最多接收挂载点指定的大小。在 JetStream 上，一个批由一次或多次拉取组成，带走消费者现有的消息，`pull_expires` 决定空批等待多久。在 Core 上，批在客户端组装，达到该大小或第一条消息之后 10 毫秒时结束。

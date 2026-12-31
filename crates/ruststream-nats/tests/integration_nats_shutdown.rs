@@ -4,13 +4,17 @@
 //! the server can say that a stopping service's last messages arrived, and a stop that returned
 //! owes an error to whatever is sent afterwards. Skipped unless `NATS_TEST_URL` is set.
 
-use std::sync::Arc;
+use std::hint;
+use std::sync::{Arc, Barrier};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use async_nats::{ConnectOptions, Event};
 use futures::{FutureExt, StreamExt};
 use ruststream::runtime::PublishExt;
-use ruststream::{Broker, ConnectedBroker, Settle, Subscriber};
+use ruststream::{
+    Broker, ConnectedBroker, RetryDeclaration, Settle, Subscriber, SubscriptionSource, nonzero,
+};
 use ruststream_nats::{
     ConnectedNatsBroker, JetStreamPublish, NatsBroker, NatsError, NatsMessage, NatsPublish,
     NatsRequest,
@@ -34,6 +38,9 @@ const PROMPT: Duration = Duration::from_secs(5);
 /// acknowledgements.
 const STOPS: usize = 50;
 const HELD: usize = 100;
+/// The same of the test of dead letters that race the stop, where few stops hit the moment.
+const RACED_STOPS: usize = 600;
+const RACED: usize = 3;
 /// The subject a stop asks the server to confirm on.
 const CONFIRMATION: &[u8] = b"$JS.API.INFO";
 
@@ -600,4 +607,76 @@ async fn every_handle_of_a_stopped_broker_answers_an_error() {
         .map(|(handle, _)| *handle)
         .collect();
     assert!(accepted.is_empty(), "accepted after the stop: {accepted:?}");
+}
+
+/// Settles `delivery` with a retry, `after` this many microseconds from `start`. The answer to a
+/// spent delivery does not wait for the server.
+fn retried(delivery: NatsMessage, start: Arc<Barrier>, after: u64) -> thread::JoinHandle<bool> {
+    thread::spawn(move || {
+        start.wait();
+        let due = Instant::now() + Duration::from_micros(after);
+        while Instant::now() < due {
+            hint::spin_loop();
+        }
+        let answer = delivery.nack(true).now_or_never();
+        answer.expect("answered at once").is_ok()
+    })
+}
+
+// A settlement that races the stop is refused, or the stop waits for its letter. A clean stop
+// therefore leaves no accepted one undone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dead_letter_accepted_during_the_stop_is_waited_for() {
+    let Some(url) = live::url("NATS_TEST_URL") else {
+        return;
+    };
+    let Some(fixture) = JetStreamFixture::open("shutdown", "raced_letter").await else {
+        return;
+    };
+    let declared = RetryDeclaration::new()
+        .with_max_attempts(nonzero!(1u32))
+        .with_dead_letter(fixture.subject("dead"));
+
+    let mut undone = Vec::new();
+    for stop in 0..RACED_STOPS {
+        let leaf = format!("stop-{stop}");
+        for _ in 0..RACED {
+            fixture.publish(&leaf, b"held").await;
+        }
+        let connected = connect(&url).await;
+        let source = SubscriptionSource::<ConnectedNatsBroker>::declare_retry(
+            fixture.consumer(&leaf).durable(&leaf),
+            &declared,
+        );
+        let mut subscriber = connected.subscribe_with(source).await.expect("subscribe");
+        let start = Arc::new(Barrier::new(RACED + 1));
+        let mut settling = Vec::with_capacity(RACED);
+        {
+            let mut stream = std::pin::pin!(subscriber.stream());
+            for place in 0..RACED {
+                let delivery = next_delivery(&mut stream, WAIT).await;
+                // Spread over the first microseconds of the stop.
+                let after = (stop + place * 7) % 40;
+                settling.push(retried(delivery, Arc::clone(&start), after as u64));
+            }
+        }
+        start.wait();
+        connected.shutdown().await.expect("a clean stop");
+
+        let accepted = settling
+            .into_iter()
+            .map(|settled| settled.join().expect("settled"))
+            .filter(|accepted| *accepted)
+            .count();
+        let info = consumer_info(&fixture.connected, &fixture.stream, &leaf).await;
+        let settled = RACED - info.num_ack_pending;
+        if settled != accepted {
+            undone.push((stop, accepted, settled));
+        }
+    }
+    fixture.teardown().await;
+    assert!(
+        undone.is_empty(),
+        "(stop, accepted, settled on the server): {undone:?}"
+    );
 }

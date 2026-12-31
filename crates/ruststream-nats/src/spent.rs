@@ -280,11 +280,11 @@ impl Rule {
         else {
             return Err(AckError::Broker("this delivery has no dead letter".into()));
         };
-        if server.connection.is_closed() {
+        let Some(place) = server.connection.admit_letter() else {
             return Err(AckError::Broker(
                 "the connection is closed, so the dead letter cannot be sent".into(),
             ));
-        }
+        };
         // From the framework's headers, which are lower case. The wire's own would carry the
         // names the server acts on, and the stream would drop the letter as a duplicate of its
         // original while confirming it.
@@ -292,7 +292,7 @@ impl Rule {
             .map_err(|err| AckError::Broker(Box::new(err)))?
             .unwrap_or_default();
         let connection = Arc::clone(&server.connection);
-        connection.spawn_letter(self.deliver(original, headers));
+        connection.spawn_letter(place, self.deliver(original, headers));
         Ok(())
     }
 

@@ -14,6 +14,7 @@ mod integration_nats_batch_ends;
 mod integration_nats_batch_pulls;
 mod integration_nats_batch_slow;
 mod integration_nats_consumer;
+mod integration_nats_max_deliver;
 mod integration_nats_retry;
 mod integration_nats_shutdown;
 mod lent;

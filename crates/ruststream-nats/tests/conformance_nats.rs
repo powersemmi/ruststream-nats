@@ -125,7 +125,8 @@ async fn consumer_passes_lifecycle() {
 
 // A descriptor that addresses its own retry copies promises that a publish to the address it
 // reports arrives at the subscription that reported it. On NATS that address is the subject a Core
-// subscription reads and the filter a consumer reads, and this is what holds both to the promise.
+// subscription reads, and this is what holds it to the promise. A consumer's retries are the
+// server's, so it reports no address.
 #[allow(clippy::redundant_closure, clippy::redundant_closure_for_method_calls)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn in_process_reports_a_reachable_subject() {
@@ -149,37 +150,6 @@ async fn reports_a_reachable_subject() {
         |connected| connected.publisher(NatsPublish),
     )
     .await;
-}
-
-#[allow(clippy::redundant_closure, clippy::redundant_closure_for_method_calls)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn in_process_reports_a_reachable_consumer_filter() {
-    harness::redelivery_address(
-        in_process,
-        |subject| JetStreamSubject::new(subject, "CONFORMANCE"),
-        |connected| connected.publisher(NatsPublish),
-    )
-    .await;
-}
-
-#[allow(clippy::redundant_closure, clippy::redundant_closure_for_method_calls)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn reports_a_reachable_consumer_filter() {
-    let Some(url) = nats_url() else {
-        return;
-    };
-    // The consumer reads a stream, so the stream has to exist before the suite opens one. It
-    // captures the whole prefix the suite draws its unique subject from.
-    let (admin, stream) = create_stream(&url, "REDELIVERY", "conformance.redelivery.>").await;
-
-    harness::redelivery_address(
-        || NatsBroker::new(url.clone()),
-        |subject| JetStreamSubject::new(subject, stream.clone()),
-        |connected| connected.publisher(NatsPublish),
-    )
-    .await;
-
-    delete_stream(admin, &stream).await;
 }
 
 #[allow(clippy::redundant_closure, clippy::redundant_closure_for_method_calls)]

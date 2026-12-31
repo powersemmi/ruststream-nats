@@ -29,6 +29,7 @@ use ruststream_nats::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::integration_nats_max_deliver::Log;
 use crate::lent::Lent;
 use crate::raw::{raw, refusal, request, store};
 
@@ -1571,4 +1572,190 @@ async fn a_refused_request_keeps_its_error() {
         matches!(refusal(&err), NatsError::Closed { .. }),
         "got {err}"
     );
+}
+
+// What the crate does with a delivery the consumer will not repeat, on the production app. The
+// live suite holds the server to the same counts.
+
+/// The consumer stops at three, before the registration's cap of five.
+#[subscriber(JetStreamSubject::new("spent.named", "SPENT")
+    .durable("named")
+    .max_deliver(nonzero!(3u32)))]
+async fn spent_at_the_limit(order: &Order) -> HandlerOutcome {
+    let _ = order.id;
+    HandlerOutcome::retry()
+}
+
+/// The registration's cap of two is reached before the consumer's limit.
+#[subscriber(JetStreamSubject::new("spent.capped", "SPENT")
+    .durable("capped")
+    .max_deliver(nonzero!(5u32)))]
+async fn spent_at_the_cap(order: &Order) -> HandlerOutcome {
+    let _ = order.id;
+    HandlerOutcome::retry()
+}
+
+#[subscriber(JetStreamSubject::new("spent.delayed", "SPENT")
+    .durable("delayed")
+    .max_deliver(nonzero!(1u32)))]
+async fn spent_at_once(order: &Order) -> HandlerOutcome {
+    let _ = order.id;
+    HandlerOutcome::retry_after(Duration::from_secs(60))
+}
+
+#[subscriber(JetStreamSubject::new("spent.silent", "SPENT")
+    .durable("silent")
+    .max_deliver(nonzero!(2u32)))]
+async fn spent_with_nowhere_to_go(order: &Order) -> HandlerOutcome {
+    let _ = order.id;
+    HandlerOutcome::retry()
+}
+
+#[subscriber(JetStreamSubject::new("spent.refused", "SPENT")
+    .durable("refused")
+    .max_deliver(nonzero!(3u32)))]
+async fn spent_with_a_refused_letter(order: &Order) -> HandlerOutcome {
+    let _ = order.id;
+    HandlerOutcome::retry()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_spent_delivery_ends_in_one_dead_letter() -> Result<(), Box<dyn std::error::Error>> {
+    let app =
+        RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(NatsBroker::new(URL), |b| {
+            b.include(spent_at_the_limit)
+                .max_attempts(nonzero!(5u32))
+                .dead_letter("spent.named.dead")
+                .include(spent_at_the_cap)
+                .max_attempts(nonzero!(2u32))
+                .dead_letter("spent.capped.dead")
+                .include(spent_at_once)
+                .dead_letter("spent.delayed.dead")
+                .include(spent_with_nowhere_to_go)
+        });
+    let tb = TestApp::start(app).await?;
+    let cases = [
+        ("spent.named", 3),
+        ("spent.capped", 2),
+        ("spent.delayed", 1),
+        ("spent.silent", 2),
+    ];
+    for (subject, _) in cases {
+        tb.broker::<NatsBroker>()
+            .message(&Order { id: 7 })
+            .to(subject)
+            .publish()
+            .await?;
+    }
+    // Long past the delay and the ack wait: nothing comes back.
+    tb.advance(Duration::from_secs(120)).await?;
+
+    let broker = tb.broker::<NatsBroker>();
+    for (subject, deliveries) in cases {
+        broker.subscriber(subject).assert_called(deliveries);
+    }
+    for dead in [
+        "spent.named.dead",
+        "spent.capped.dead",
+        "spent.delayed.dead",
+    ] {
+        broker
+            .published::<Order>(dead)
+            .assert_called_once()
+            .with(&Order { id: 7 });
+    }
+    tb.shutdown().await?;
+    Ok(())
+}
+
+// A letter the server refuses leaves the original unacknowledged, so the consumer redelivers it
+// after its ack wait, and no more than its limit allows.
+#[tokio::test(start_paused = true)]
+async fn a_refused_letter_is_tried_again_up_to_the_limit() -> Result<(), Box<dyn std::error::Error>>
+{
+    let app =
+        RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(NatsBroker::new(URL), |b| {
+            b.include(spent_with_a_refused_letter)
+                .max_attempts(nonzero!(1u32))
+                .dead_letter("not a subject")
+        });
+    let tb = TestApp::start(app).await?;
+    tb.broker::<NatsBroker>()
+        .message(&Order { id: 1 })
+        .to("spent.refused")
+        .publish()
+        .await?;
+    // One ack wait per redelivery, and two more for any the consumer should not make.
+    for _ in 0..4 {
+        tb.advance(Duration::from_secs(31)).await?;
+    }
+
+    tb.broker::<NatsBroker>()
+        .subscriber("spent.refused")
+        .assert_called(3);
+    tb.shutdown().await?;
+    Ok(())
+}
+
+/// A durable keeps the limit it has until a subscription names another, and an unsettled delivery
+/// stops at it too.
+#[tokio::test(start_paused = true)]
+async fn an_unsettled_delivery_stops_at_the_consumers_limit() {
+    let broker = connected().await;
+    let named = JetStreamSubject::new("orders.limited", "ORDERS").durable("limited");
+    drop(
+        broker
+            .subscribe_with(named.clone().max_deliver(nonzero!(2u32)))
+            .await
+            .expect("subscribe"),
+    );
+    let mut subscriber = broker.subscribe_with(named).await.expect("subscribe again");
+    broker
+        .publisher(NatsPublish)
+        .message(&raw(b"once"))
+        .to("orders.limited")
+        .publish()
+        .await
+        .expect("publish");
+
+    let mut stream = Box::pin(subscriber.stream());
+    for _ in 0..2 {
+        drop(next_message(&mut stream).await);
+        tokio::time::sleep(Duration::from_secs(31)).await;
+    }
+    assert!(
+        !has_waiting(&mut stream),
+        "the consumer delivers it no more"
+    );
+}
+
+#[subscriber(JetStreamSubject::new("spent.unbounded", "SPENT").durable("unbounded"))]
+async fn never_spent(order: &Order) -> HandlerOutcome {
+    let _ = order.id;
+    HandlerOutcome::ack()
+}
+
+/// A dead letter that nothing can send is said at start, and the service starts.
+#[tokio::test(start_paused = true)]
+async fn a_dead_letter_nothing_bounds_is_warned_about_at_start()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (log, _guard) = Log::capture();
+    let app = RustStream::new(AppInfo::new("orders", "0.1.0"))
+        .with_broker(NatsBroker::new(URL), |b| {
+            b.include(never_spent).dead_letter("spent.unbounded.dead")
+        });
+    let tb = TestApp::start(app).await?;
+
+    let warned = log.lines("WARN", "nothing bounds the deliveries");
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    for part in [
+        "spent.unbounded",
+        "\"unbounded\"",
+        "spent.unbounded.dead",
+        "max_deliver",
+    ] {
+        assert!(warned[0].contains(part), "no {part} in {}", warned[0]);
+    }
+    tb.shutdown().await?;
+    Ok(())
 }

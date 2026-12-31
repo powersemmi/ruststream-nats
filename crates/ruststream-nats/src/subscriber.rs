@@ -14,6 +14,7 @@ use futures::{Stream, StreamExt, future::Either};
 use ruststream::{BatchStream, BatchSubscriber, BufferedSubscriber, Subscriber};
 use std::fmt::{Debug, Formatter};
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::{pin::Pin, time::Duration};
 use tracing::warn;
 
@@ -32,6 +33,7 @@ use crate::{
     consumer,
     error::NatsError,
     message::{CoreMessage, JetStreamMessage, NatsMessage},
+    spent::Rule,
 };
 
 /// How long a partial Core NATS batch waits for further deliveries after its first one.
@@ -65,6 +67,7 @@ struct JetStreamKind {
     pull_expires: Option<Duration>,
     /// What it learned of its consumer, kept from one batch stream to the next.
     standing: Standing,
+    rule: Option<Arc<Rule>>,
 }
 
 /// The plain Core NATS subscription: one delivery per stream item, which is what
@@ -238,6 +241,7 @@ impl NatsSubscriber {
         consumer: PullConsumer,
         pull_expires: Option<Duration>,
         jetstream: JetStream,
+        rule: Option<Arc<Rule>>,
     ) -> Self {
         Self {
             subject,
@@ -249,6 +253,7 @@ impl NatsSubscriber {
                 stream_name,
                 pull_expires,
                 standing: Standing::new(),
+                rule,
             })),
         }
     }
@@ -258,8 +263,8 @@ fn core_message(msg: async_nats::Message) -> NatsMessage {
     NatsMessage::Core(Box::new(CoreMessage::new(msg)))
 }
 
-fn jetstream_message(msg: async_nats::jetstream::Message) -> NatsMessage {
-    NatsMessage::JetStream(Box::new(JetStreamMessage::new(msg)))
+fn jetstream_message(msg: async_nats::jetstream::Message, rule: Option<Arc<Rule>>) -> NatsMessage {
+    NatsMessage::JetStream(Box::new(JetStreamMessage::new(msg, rule)))
 }
 
 impl Subscriber for NatsSubscriber {
@@ -274,9 +279,10 @@ impl Subscriber for NatsSubscriber {
             // Batching does not change the per-message path: the adapter forwards it untouched.
             SubscriberKind::Core(core) => Either::Left(core.stream()),
             SubscriberKind::JetStream(js) => {
+                let JetStreamKind { inner, rule, .. } = &mut **js;
                 let stream =
-                    poll_fn(move |cx| js.inner.as_mut().poll_next(cx)).map(|item| match item {
-                        Ok(msg) => Ok(jetstream_message(msg)),
+                    poll_fn(move |cx| inner.as_mut().poll_next(cx)).map(|item| match item {
+                        Ok(msg) => Ok(jetstream_message(msg, rule.clone())),
                         Err(err) => {
                             warn!(target: "ruststream::nats", error = %err, "jetstream fetch error");
                             Err(NatsError::JetStream(Box::new(err)))
@@ -289,13 +295,14 @@ impl Subscriber for NatsSubscriber {
                 Either::Right(stream)
             }
             #[cfg(feature = "testing")]
-            SubscriberKind::InProcessJetStream(consumer) => Either::Right(Either::Right(
-                poll_fn(move |cx| consumer.poll_next(cx)).map(|delivery| {
+            SubscriberKind::InProcessJetStream(consumer) => Either::Right(Either::Right({
+                let rule = consumer.rule();
+                poll_fn(move |cx| consumer.poll_next(cx)).map(move |delivery| {
                     Ok(NatsMessage::JetStream(Box::new(
-                        JetStreamMessage::in_process(delivery),
+                        JetStreamMessage::in_process(delivery, rule.clone()),
                     )))
-                }),
-            )),
+                })
+            })),
         }
     }
 }
@@ -369,23 +376,27 @@ impl BatchSubscriber for NatsSubscriber {
                 let consumer = &js.consumer;
                 let client = &js.client;
                 let standing = &mut js.standing;
+                let rule = js.rule.clone();
                 let jetstream = js.jetstream.clone();
                 let pulls = match consumer::pull_expires(consumer, js.pull_expires) {
-                    Ok(expires) => Sides::left(Pulls::new(
-                        move |max, at_most: Option<Duration>| {
-                            let wait = at_most.map_or(expires, |at_most| at_most.min(expires));
-                            pull::open(consumer, client, max, wait, expires)
-                        },
-                        jetstream,
-                        expires,
-                        size,
-                        consumer.cached_info(),
-                        Question::new(
-                            move || ask(consumer, ASK_FOR.min(expires)),
-                            standing,
+                    Ok(expires) => Sides::left(
+                        Pulls::new(
+                            move |max, at_most: Option<Duration>| {
+                                let wait = at_most.map_or(expires, |at_most| at_most.min(expires));
+                                pull::open(consumer, client, max, wait, expires)
+                            },
+                            jetstream,
+                            expires,
+                            size,
                             consumer.cached_info(),
-                        ),
-                    )),
+                            Question::new(
+                                move || ask(consumer, ASK_FOR.min(expires)),
+                                standing,
+                                consumer.cached_info(),
+                            ),
+                        )
+                        .ruled(rule),
+                    ),
                     // Every pull would be refused the same way, so the subscription ends.
                     Err(err) => Sides::right(Refused::new(err)),
                 };

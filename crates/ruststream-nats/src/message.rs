@@ -7,7 +7,7 @@
 )]
 
 use std::fmt::{Debug, Formatter};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_nats::jetstream::AckKind;
@@ -16,6 +16,7 @@ use ruststream::{AckError, HeaderMap, IncomingMessage, Partitioned, Settle, Str}
 use crate::convert::headers_from_nats;
 #[cfg(feature = "testing")]
 use crate::in_process::{JetStreamDelivery, Release};
+use crate::spent::{Rule, Verdict};
 
 /// A NATS delivery. Two flavours: core NATS (no ack) and `JetStream` (real ack/nack/redelivery).
 ///
@@ -103,6 +104,8 @@ pub struct JetStreamMessage {
     inner: JetStreamInner,
     /// `None` where the delivery carried no headers; see [`CoreMessage::headers`].
     headers: Option<HeaderMap>,
+    /// What the subscription does with a spent delivery; `None` where nothing spends one.
+    rule: Option<Arc<Rule>>,
 }
 
 /// A consumer's delivery: the client's, or, under the `testing` feature, the in-process
@@ -140,7 +143,7 @@ impl Debug for JetStreamMessage {
 }
 
 impl JetStreamMessage {
-    pub(crate) fn new(inner: async_nats::jetstream::Message) -> Self {
+    pub(crate) fn new(inner: async_nats::jetstream::Message, rule: Option<Arc<Rule>>) -> Self {
         let headers = inner
             .message
             .headers
@@ -149,12 +152,13 @@ impl JetStreamMessage {
         Self {
             inner: JetStreamInner::Nats(inner),
             headers,
+            rule,
         }
     }
 
     /// A delivery of the in-process transport.
     #[cfg(feature = "testing")]
-    pub(crate) fn in_process(delivery: JetStreamDelivery) -> Self {
+    pub(crate) fn in_process(delivery: JetStreamDelivery, rule: Option<Arc<Rule>>) -> Self {
         let headers = delivery
             .message
             .headers
@@ -163,6 +167,7 @@ impl JetStreamMessage {
         Self {
             inner: JetStreamInner::InProcess(Box::new(delivery)),
             headers,
+            rule,
         }
     }
 
@@ -200,6 +205,58 @@ impl JetStreamMessage {
                 delivered: i64::try_from(delivery.info.delivered).unwrap_or(i64::MAX),
                 pending: delivery.info.pending,
             }),
+        }
+    }
+}
+
+async fn answer(inner: &async_nats::jetstream::Message, kind: AckKind) -> Result<(), AckError> {
+    inner
+        .ack_with(kind)
+        .await
+        .map_err(|err| AckError::Broker(format_err(err)))
+}
+
+/// The negative acknowledgement that brings a delivery back, now or after `delay`.
+async fn retry_later(inner: JetStreamInner, delay: Option<Duration>) -> Result<(), AckError> {
+    match inner {
+        JetStreamInner::Nats(inner) => answer(&inner, AckKind::Nak(delay)).await,
+        #[cfg(feature = "testing")]
+        JetStreamInner::InProcess(delivery) => match delay {
+            Some(delay) => delivery.nack_after(delay),
+            None => delivery.nack(true),
+        },
+    }
+}
+
+impl JetStreamMessage {
+    /// What a retry of this delivery comes to and its number, `None` while it has retries left.
+    fn spent(&self) -> Option<(Verdict, u64)> {
+        let rule = self.rule.as_ref()?;
+        let delivered = self.metadata()?.delivered.unsigned_abs();
+        let verdict = rule.verdict(delivered);
+        (verdict != Verdict::Retry).then_some((verdict, delivered))
+    }
+
+    /// Settles a delivery the handler asks to have again, now or after `delay`. A spent one does
+    /// not come back: it goes to the dead letter, or ends without one.
+    async fn retry(self, delay: Option<Duration>) -> Result<(), AckError> {
+        let spent = self.spent();
+        let (Some(rule), Some((verdict, delivered))) = (self.rule, spent) else {
+            return retry_later(self.inner, delay).await;
+        };
+        rule.warn_spent(delivered);
+        match self.inner {
+            JetStreamInner::Nats(inner) => match verdict {
+                Verdict::Letter => rule.send(inner, self.headers.as_ref()),
+                Verdict::Term => answer(&inner, AckKind::Term).await,
+                Verdict::Refuse | Verdict::Retry => answer(&inner, AckKind::Nak(None)).await,
+            },
+            #[cfg(feature = "testing")]
+            JetStreamInner::InProcess(delivery) => match verdict {
+                Verdict::Letter => rule.send_in_process(*delivery, self.headers.as_ref()),
+                Verdict::Term => delivery.nack(false),
+                Verdict::Refuse | Verdict::Retry => delivery.nack(true),
+            },
         }
     }
 }
@@ -283,33 +340,26 @@ impl Settle for NatsMessage {
     async fn nack(self, requeue: bool) -> Result<(), AckError> {
         match self {
             Self::Core(_) => Err(AckError::Unsupported),
-            Self::JetStream(m) => {
-                let inner = match m.inner {
-                    JetStreamInner::Nats(inner) => inner,
-                    #[cfg(feature = "testing")]
-                    JetStreamInner::InProcess(delivery) => return delivery.nack(requeue),
-                };
-                let kind = if requeue {
-                    AckKind::Nak(None)
-                } else {
-                    AckKind::Term
-                };
-                inner
-                    .ack_with(kind)
-                    .await
-                    .map_err(|err| AckError::Broker(format_err(err)))
-            }
+            Self::JetStream(m) if requeue => m.retry(None).await,
+            Self::JetStream(m) => match m.inner {
+                JetStreamInner::Nats(inner) => answer(&inner, AckKind::Term).await,
+                #[cfg(feature = "testing")]
+                JetStreamInner::InProcess(delivery) => delivery.nack(false),
+            },
         }
     }
 
-    /// Whether this delivery can honor a native delayed redelivery.
-    ///
-    /// `true` for every `JetStream` delivery: the protocol carries the delay in the negative
-    /// acknowledgement itself, so no opt-in infrastructure is needed. Core NATS has no
-    /// acknowledgement at all, so a core delivery reports `false` and the runtime applies its
-    /// broker-agnostic deferred re-publish instead.
+    // Every JetStream delivery accepts a delay, a spent one included: a refusal makes the runtime
+    // log that it requeues at once and drops the delay, about a message that does not come back.
+    // The exception is a live `TestApp`, which waits for the redelivery of every delay accepted
+    // here and would wait for a spent delivery forever.
     fn supports_nack_after(&self) -> bool {
-        matches!(self, Self::JetStream(_))
+        match self {
+            Self::Core(_) => false,
+            #[cfg(feature = "testing")]
+            Self::JetStream(m) if matches!(m.inner, JetStreamInner::Nats(_)) => m.spent().is_none(),
+            Self::JetStream(_) => true,
+        }
     }
 
     /// Redelivers this message no sooner than `delay`, natively: `JetStream`'s negative
@@ -325,14 +375,7 @@ impl Settle for NatsMessage {
     async fn nack_after(self, delay: Duration) -> Result<(), AckError> {
         match self {
             Self::Core(_) => Err(AckError::Unsupported),
-            Self::JetStream(m) => match m.inner {
-                JetStreamInner::Nats(inner) => inner
-                    .ack_with(AckKind::Nak(Some(delay)))
-                    .await
-                    .map_err(|err| AckError::Broker(format_err(err))),
-                #[cfg(feature = "testing")]
-                JetStreamInner::InProcess(delivery) => delivery.nack_after(delay),
-            },
+            Self::JetStream(m) => m.retry(Some(delay)).await,
         }
     }
 }

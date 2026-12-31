@@ -5,6 +5,7 @@ use std::fmt::Display;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -22,6 +23,7 @@ use tracing::warn;
 use crate::in_process::Consumer;
 #[cfg(feature = "testing")]
 use crate::message::JetStreamMessage;
+use crate::spent::Rule;
 use crate::{error::NatsError, message::NatsMessage};
 
 use super::ask::{ASK_FOR, Answer, Question};
@@ -105,6 +107,8 @@ pin_project! {
         short: bool,
         // What a delivery is acknowledged through.
         jetstream: JetStream,
+        // What a delivery does when it is spent.
+        rule: Option<Arc<Rule>>,
         size: NonZeroUsize,
         // The most one request may ask for, the most one batch can hold unacknowledged, and what
         // the request in flight has yet to deliver.
@@ -155,6 +159,7 @@ where
             question,
             short: false,
             jetstream,
+            rule: None,
             size,
             // Zero or less means no limit.
             max_request: within(consumer.config.max_batch),
@@ -168,6 +173,21 @@ where
             backoff: Duration::ZERO,
         }
     }
+
+    /// Hands every delivery the subscription's rule.
+    pub(super) fn ruled(mut self, rule: Option<Arc<Rule>>) -> Self {
+        self.rule = rule;
+        self
+    }
+}
+
+/// The delivery of `message`, acknowledged through `jetstream`.
+fn delivered(message: Message, jetstream: &JetStream, rule: Option<&Arc<Rule>>) -> NatsMessage {
+    let delivery = Delivery {
+        message,
+        context: jetstream.clone(),
+    };
+    jetstream_message(delivery, rule.cloned())
 }
 
 impl<Fetch, Fetching, Answers, Ask, Asking> BatchStream<Vec<NatsMessage>>
@@ -200,10 +220,7 @@ where
             if let Some(mut batch) = this.batch.as_mut().as_pin_mut() {
                 match ready!(batch.as_mut().poll_next(cx)) {
                     Some(Ok(message)) => {
-                        slot.push(jetstream_message(Delivery {
-                            message,
-                            context: this.jetstream.clone(),
-                        }));
+                        slot.push(delivered(message, this.jetstream, this.rule.as_ref()));
                         *this.due = this.due.saturating_sub(1);
                         if slot.len() < this.size.get() {
                             continue;
@@ -457,7 +474,7 @@ impl BatchStream<Vec<NatsMessage>> for InProcessPulls<'_> {
         while slot.len() < this.size.get() {
             match this.consumer.poll_next(cx) {
                 Poll::Ready(Some(delivery)) => slot.push(NatsMessage::JetStream(Box::new(
-                    JetStreamMessage::in_process(delivery),
+                    JetStreamMessage::in_process(delivery, this.consumer.rule()),
                 ))),
                 Poll::Ready(None) if slot.is_empty() => return Poll::Ready(None),
                 Poll::Pending if slot.is_empty() => return Poll::Pending,

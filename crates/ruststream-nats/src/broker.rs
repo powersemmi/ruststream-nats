@@ -28,12 +28,14 @@ use bytes::Bytes;
 #[cfg(feature = "testing")]
 use ruststream::testing::{Coordinator, InProcess, TestableBroker};
 use ruststream::{
-    AddressedCopies, Broker, ConnectedBroker, DefaultPublish, DescribeServer, ServerSpec, Subscribe,
+    AddressedCopies, Broker, ConnectedBroker, DefaultPublish, DescribeServer, RetryDeclaration,
+    ServerSpec, Subscribe,
 };
 #[cfg(feature = "testing")]
 use ruststream::{OutgoingMessage, RawMessage};
 use tokio::runtime::Handle;
 use tokio::time::{Instant, timeout, timeout_at};
+use tokio_util::task::TaskTracker;
 
 use crate::consumer::{self, NamedSettings};
 #[cfg(feature = "testing")]
@@ -41,6 +43,7 @@ use crate::in_process::{self, Bus, Origin, PublishMode, RouteBook};
 use crate::{
     error::NatsError,
     publisher::{NatsPublish, NatsPublishPolicy},
+    spent::{Letter, Rule},
     subject::{CoreSubject, NatsSubscription, SubscriptionPlan},
     subscriber::NatsSubscriber,
 };
@@ -56,6 +59,8 @@ pub(crate) struct NatsConnection {
     /// Why optional: a client adopted through `from_client` may be handed over outside any
     /// runtime, and then the caller's runtime is the only one there is.
     runtime: Option<Handle>,
+    /// The dead letters under way, which a stop waits for.
+    letters: TaskTracker,
 }
 
 impl Debug for NatsConnection {
@@ -72,7 +77,22 @@ impl NatsConnection {
             client,
             closed: AtomicBool::new(false),
             runtime,
+            letters: TaskTracker::new(),
         })
+    }
+
+    /// Whether the broker has shut down.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Runs the sending of a dead letter on the runtime the broker connected on: the thread of
+    /// the handler that asked for it may end first.
+    pub(crate) fn spawn_letter(&self, letter: impl Future<Output = ()> + Send + 'static) {
+        match &self.runtime {
+            Some(runtime) => self.letters.spawn_on(letter, runtime),
+            None => self.letters.spawn(letter),
+        };
     }
 
     /// A `JetStream` context on this connection. The context starts its acknowledgement task as
@@ -545,8 +565,9 @@ impl ConnectedNatsBroker {
                 stream,
                 consumer,
                 pull_expires,
+                retry,
             } => {
-                self.subscribe_jetstream(subject, stream, consumer, pull_expires)
+                self.subscribe_jetstream(subject, stream, consumer, pull_expires, retry)
                     .await
             }
         }
@@ -587,6 +608,7 @@ impl ConnectedNatsBroker {
         stream_name: &str,
         named: NamedSettings<'_>,
         pull_expires: Option<Duration>,
+        retry: &RetryDeclaration,
     ) -> Result<NatsSubscriber, NatsError> {
         let connection = self.connection();
         connection.live_client(subject)?;
@@ -597,6 +619,16 @@ impl ConnectedNatsBroker {
             .map_err(|err| NatsError::JetStream(Box::new(err)))?;
 
         let consumer = consumer::open(&ctx, &stream, stream_name, named).await?;
+        // What `open` returned carries the consumer's configuration, so the server's limit takes
+        // no request of its own.
+        let info = consumer.cached_info();
+        let letter = match retry.dead_letter() {
+            Some(destination) => {
+                Some(Letter::open(&ctx, Arc::clone(connection), destination, &info.config).await)
+            }
+            None => None,
+        };
+        let rule = Rule::new(subject, &info.name, retry, info.config.max_deliver, letter);
         // The stream spawns the consumer's pull loop as it opens.
         let pulling = consumer.clone();
         let messages = connection
@@ -611,6 +643,7 @@ impl ConnectedNatsBroker {
             consumer,
             pull_expires,
             ctx,
+            rule,
         ))
     }
 }
@@ -632,9 +665,6 @@ impl ConnectedBroker for ConnectedNatsBroker {
                 });
             }
         };
-        // Marked closed first: a publisher aliasing the connection must not slip a message into a
-        // connection that is already going away.
-        connection.closed.store(true, Ordering::Release);
         let client = connection.client();
         let stats = client.statistics();
         let connects = stats.connects.load(Ordering::Relaxed);
@@ -645,6 +675,23 @@ impl ConnectedBroker for ConnectedNatsBroker {
             .timeout()
             .and_then(|patience| now.checked_add(patience))
             .unwrap_or(now + STOP_BOUND);
+
+        // The dead letters under way publish and acknowledge through this connection. They get
+        // half of the stop's time at most: a dead stream that never confirms must not leave the
+        // flush, which carries what every other subscription wrote, with none.
+        let letters_by = now + (deadline - now) / 2;
+        connection.letters.close();
+        // What is left is counted below, after the flag.
+        let _ = timeout_at(letters_by, connection.letters.wait()).await;
+        // Marked closed before the flush: a publisher aliasing the connection must not slip a
+        // message into a connection that is already going away.
+        connection.closed.store(true, Ordering::Release);
+        // Why a second wait: a settlement reads the flag and then starts its letter, so one may
+        // have started after the first wait ended and before the flag was set.
+        let unsent = match timeout_at(letters_by, connection.letters.wait()).await {
+            Ok(()) => 0,
+            Err(_) => connection.letters.len(),
+        };
 
         // A publish and an acknowledgement are only queued for the client's connection task, so
         // a process that ends now takes them with it. A flush returns once they are written, and
@@ -667,6 +714,15 @@ impl ConnectedBroker for ConnectedNatsBroker {
         // Queued after the round trip, since the drain ends the connection task without waiting
         // for the server.
         let drained = timeout_at(deadline, close(client)).await;
+        if unsent > 0 {
+            return Err(NatsError::Shutdown(
+                format!(
+                    "{unsent} dead letter(s) were not confirmed when the stop gave up, so their \
+                     originals are not acknowledged"
+                )
+                .into(),
+            ));
+        }
         written?;
         if reconnected {
             return Err(NatsError::Shutdown(
@@ -692,7 +748,7 @@ impl ConnectedBroker for ConnectedNatsBroker {
 }
 
 /// How long a stop waits for a client that was given no request timeout.
-const STOP_BOUND: Duration = Duration::from_secs(10);
+pub(crate) const STOP_BOUND: Duration = Duration::from_secs(10);
 
 /// How long a healthy server is given to answer a confirmation.
 const CONFIRM_BOUND: Duration = Duration::from_secs(3);

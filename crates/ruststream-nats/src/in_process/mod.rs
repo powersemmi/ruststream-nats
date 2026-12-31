@@ -18,7 +18,8 @@
 //! publish expectations; durable and ephemeral consumers with their deliver policy, the settings
 //! a later subscription of a durable keeps or changes, their
 //! metadata, negative acknowledgement, termination, delayed redelivery and the `ack_wait`
-//! redelivery of a delivery dropped unsettled. What belongs to the server and is left to the
+//! redelivery of a delivery dropped unsettled; `max_deliver` and the dead letter of a spent
+//! delivery. What belongs to the server and is left to the
 //! live mode: a stream's own subject list and its limits (a stream here stores what a consumer
 //! of the app reads, a publish that names a stream reaches it until a consumer of the app says
 //! what that stream serves, and from then on a subject outside it is refused), `max_ack_pending`,
@@ -45,6 +46,7 @@ pub(crate) use routes::{Route, RouteBook};
 
 use crate::consumer::{NamedSettings, is_name};
 use crate::error::NatsError;
+use crate::spent::{Letter, Rule};
 use crate::subject::{NatsSubscription, SubscriptionPlan};
 use crate::subscriber::NatsSubscriber;
 use bus::ConsumerSpec;
@@ -201,7 +203,10 @@ pub(crate) fn subscribe<S: NatsSubscription>(
             Ok(NatsSubscriber::in_process_core(subject.to_owned(), feed))
         }
         SubscriptionPlan::JetStream {
-            stream, consumer, ..
+            stream,
+            consumer,
+            retry,
+            ..
         } => {
             let NamedSettings {
                 durable,
@@ -227,9 +232,13 @@ pub(crate) fn subscribe<S: NatsSubscription>(
                 named: consumer,
             })?;
             book.record(route);
+            let letter = retry
+                .dead_letter()
+                .map(|destination| Letter::in_process(Arc::clone(bus), destination));
+            let rule = Rule::new(subject, state.name(), retry, state.max_deliver(), letter);
             Ok(NatsSubscriber::in_process_jetstream(
                 subject.to_owned(),
-                Consumer::new(feed, requeue, state),
+                Consumer::new(feed, requeue, state, rule),
             ))
         }
     }

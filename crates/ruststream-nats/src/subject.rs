@@ -23,7 +23,8 @@ pub use async_nats::jetstream::consumer::DeliverPolicy;
 use ruststream::asyncapi::{Binding, Bindings};
 use ruststream::runtime::IntoSource;
 use ruststream::{
-    AddressedCopies, NamedCopies, RedeliveryAddress, RedeliveryAddressed, SubscriptionSource,
+    AddressedCopies, BrokerMoves, NamedCopies, RedeliveryAddress, RedeliveryAddressed,
+    RetryDeclaration, SubscriptionSource,
 };
 
 #[cfg(feature = "asyncapi")]
@@ -142,6 +143,7 @@ pub enum SubscriptionPlan<'a> {
         stream: &'a str,
         consumer: NamedSettings<'a>,
         pull_expires: Option<Duration>,
+        retry: &'a RetryDeclaration,
     },
 }
 
@@ -543,6 +545,7 @@ pub struct JetStreamSubject {
     max_deliver: Option<NonZeroU32>,
     deliver_policy: Option<DeliverPolicy>,
     pull_expires: Option<NonZeroDuration>,
+    retry: RetryDeclaration,
 }
 
 impl JetStreamSubject {
@@ -561,6 +564,7 @@ impl JetStreamSubject {
             max_deliver: None,
             deliver_policy: None,
             pull_expires: None,
+            retry: RetryDeclaration::new(),
         }
     }
 
@@ -595,6 +599,10 @@ impl JetStreamSubject {
     ///
     /// The server counts every delivery, also of a message read ahead of a handler that never ran,
     /// so a limit close to one can leave healthy messages undelivered after crashes.
+    ///
+    /// A retry of the last delivery goes to the registration's `dead_letter`: the crate publishes
+    /// it, waits for the stream to confirm it, and only then acknowledges the original. Without a
+    /// dead letter the original is refused and stays in the stream.
     ///
     /// # Examples
     ///
@@ -751,6 +759,7 @@ impl Sealed for JetStreamSubject {
                 deliver_policy: self.deliver_policy,
             },
             pull_expires: self.pull_expires.map(NonZeroDuration::get),
+            retry: &self.retry,
         }
     }
 }
@@ -887,11 +896,17 @@ impl SubscriptionSource<ConnectedNatsBroker> for CoreWildcard {
 
 impl SubscriptionSource<ConnectedNatsBroker> for JetStreamSubject {
     type Subscriber = NatsSubscriber;
-    // The consumer reads its filter subject, and a publish there reaches it.
-    type Copies = AddressedCopies;
+    // The server redelivers by itself, and the crate publishes the dead letter of a spent
+    // delivery, so the runtime has no copy to make.
+    type Copies = BrokerMoves;
 
     fn name(&self) -> &str {
         NatsSubscription::subject(self)
+    }
+
+    fn declare_retry(mut self, declaration: &RetryDeclaration) -> Self {
+        self.retry = declaration.clone();
+        self
     }
 
     async fn subscribe(
@@ -904,24 +919,6 @@ impl SubscriptionSource<ConnectedNatsBroker> for JetStreamSubject {
     #[cfg(feature = "asyncapi")]
     fn channel_bindings(&self) -> Bindings {
         self.consumer_bindings()
-    }
-}
-
-/// The consumer's filter subject, which defaults to the subject the descriptor names.
-///
-/// A `JetStream` consumer holds a delivery itself and takes the delay in its negative
-/// acknowledgement, so the framework publishes no copy here and this address is what the
-/// conformance suite checks rather than what a running service uses. A consumer filtering a
-/// pattern reports that pattern, which is not a publish destination; nothing publishes to it, and
-/// a `.to(name)` at the mount site overrides it.
-impl RedeliveryAddressed<ConnectedNatsBroker> for JetStreamSubject {
-    fn redelivery_address(
-        &self,
-        _connected: &ConnectedNatsBroker,
-    ) -> impl Future<Output = Result<RedeliveryAddress, NatsError>> {
-        ready(Ok(RedeliveryAddress::new(
-            self.consumer_filter().to_owned(),
-        )))
     }
 }
 
@@ -959,6 +956,7 @@ mod tests {
             stream,
             consumer,
             pull_expires,
+            ..
         } = descriptor.plan()
         else {
             panic!("a jetstream descriptor must plan a jetstream subscription");

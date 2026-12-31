@@ -12,6 +12,7 @@ mod message;
 mod publisher;
 mod request_reply;
 mod requester;
+mod spent;
 mod subject;
 mod subscriber;
 

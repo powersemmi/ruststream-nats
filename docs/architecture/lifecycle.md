@@ -43,8 +43,10 @@ registered the subscription, and that message does not reach it. A JetStream sub
 durable one that is there, all requests the server answers. A stream that does not exist fails the start with
 `NatsError::JetStream`.
 
-[Shutdown](../components/broker/shutdown.md) marks the connection closed first, so a publisher
-that aliases it cannot slip a message in. It waits until the server has what was already published
+[Shutdown](../components/broker/shutdown.md) gives the
+[dead letters under way](../components/settlement/dead-letters.md#the-dead-letter-of-a-jetstream-delivery)
+at most half of its time, then marks the connection closed, so a publisher that aliases it cannot
+slip a message in. It waits until the server has what was already published
 and acknowledged, then drains the client: the subscriptions stop and the connection closes. [`ClosedNatsBroker`](api:ruststream_nats::ClosedNatsBroker)
 carries the client's counters: messages sent, messages received and connects.
 

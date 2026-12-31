@@ -26,7 +26,8 @@ pub enum NatsError {
 
     /// During [`shutdown`](ruststream::ConnectedBroker::shutdown) the last messages could not be
     /// written, the client reconnected meanwhile, the server did not confirm them and the client
-    /// is disconnected, or the connection could not be drained.
+    /// is disconnected, the connection could not be drained, or a dead letter the crate was
+    /// sending was not confirmed in time.
     #[error("nats shutdown error: {0}")]
     Shutdown(#[source] Box<dyn StdError + Send + Sync>),
 

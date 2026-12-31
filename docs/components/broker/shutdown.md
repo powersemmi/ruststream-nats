@@ -18,6 +18,8 @@ The client only queues a publish or an acknowledgement, so the broker first wait
 So a reply, a publish or an acknowledgement made before the shutdown reaches the server before the service exits.
 
 The client's `request_timeout` bounds the write, ten seconds by default.
+The [dead letters](../settlement/dead-letters.md#the-dead-letter-of-a-jetstream-delivery) the crate is still sending come first and get at most half of that time.
+When some are not confirmed by then, the shutdown ends with `NatsError::Shutdown` and their count.
 When the messages cannot be written in that time, as with a server that is gone, the shutdown ends with [`NatsError::Shutdown`](api:ruststream_nats::NatsError::Shutdown).
 The server then has three seconds to answer, within the same bound.
 The request goes to `$JS.API.INFO`, which a server answers with or without JetStream.

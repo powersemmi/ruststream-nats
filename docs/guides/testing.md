@@ -134,7 +134,7 @@ NATS_TEST_URL=nats://localhost:4222 cargo test -- --test-threads=1
 ## A dead letter on a server
 
 A live `TestApp` does not see the dead letter the crate publishes for a spent JetStream delivery.
-So `publish` and `settle` do not wait for it, and the test waits with [`on_call`](api:ruststream::runtime::testing::SubscriberAssertions::on_call) on the handler of the dead-letter subject.
+So `publish` and `settle` do not wait for it, and the test waits with [`on_call`](api:ruststream::testing::SubscriberAssertions::on_call) on the handler of the dead-letter subject.
 The assertions come after the wait: one that fails inside the hook shows only as the wait running out.
 In process `settle` sees the dead letter, and a test needs none of this.
 

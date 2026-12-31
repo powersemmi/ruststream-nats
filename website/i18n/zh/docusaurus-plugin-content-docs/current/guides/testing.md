@@ -135,7 +135,7 @@ NATS_TEST_URL=nats://localhost:4222 cargo test -- --test-threads=1
 ## 服务器上的死信 {/* #a-dead-letter-on-a-server */}
 
 实时模式的 `TestApp` 看不到 crate 为耗尽的 JetStream 投递发布的死信。
-因此 `publish` 和 `settle` 不会等待它，测试用 [`on_call`](api:ruststream::runtime::testing::SubscriberAssertions::on_call) 等待死信 subject 的处理器被调用。
+因此 `publish` 和 `settle` 不会等待它，测试用 [`on_call`](api:ruststream::testing::SubscriberAssertions::on_call) 等待死信 subject 的处理器被调用。
 断言放在等待之后：钩子里失败的断言只会表现为等待超时。
 在进程内模式下，`settle` 能看到死信，这些都不需要。
 

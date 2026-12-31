@@ -143,7 +143,7 @@ impl Debug for JetStreamMessage {
 }
 
 impl JetStreamMessage {
-    pub(crate) fn new(inner: async_nats::jetstream::Message, rule: Option<Arc<Rule>>) -> Self {
+    pub(crate) fn new(inner: async_nats::jetstream::Message, rule: Option<&Arc<Rule>>) -> Self {
         let headers = inner
             .message
             .headers
@@ -152,7 +152,9 @@ impl JetStreamMessage {
         Self {
             inner: JetStreamInner::Nats(inner),
             headers,
-            rule,
+            // Cloned here on purpose: a clone made by the caller costs two more copies of the
+            // message on each delivery.
+            rule: rule.cloned(),
         }
     }
 

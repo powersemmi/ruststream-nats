@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use async_nats::client::{DrainError, FlushErrorKind};
 use async_nats::connection::State;
 use async_nats::jetstream;
 use async_nats::{Client, ConnectOptions, RequestErrorKind};
@@ -32,7 +33,7 @@ use ruststream::{
 #[cfg(feature = "testing")]
 use ruststream::{OutgoingMessage, RawMessage};
 use tokio::runtime::Handle;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::consumer::{self, NamedSettings};
 #[cfg(feature = "testing")]
@@ -655,7 +656,9 @@ impl ConnectedBroker for ConnectedNatsBroker {
         // Read before the confirmation, so the counters leave its own request and answer out.
         let messages_sent = stats.out_messages.load(Ordering::Relaxed);
         let messages_received = stats.in_messages.load(Ordering::Relaxed);
-        let unanswered = written.is_ok() && !confirm_received(client, deadline).await;
+        // A tenth of the time left is held back, so a silent server leaves the close its share.
+        let left = deadline.saturating_duration_since(Instant::now());
+        let unanswered = written.is_ok() && !confirm_received(client, deadline - left / 10).await;
         // Read right after the wait: no answer and no server means nothing says what arrived.
         let lost = unanswered && client.connection_state() != State::Connected;
         // A flush succeeds on the connection a reconnect opens, whatever the broken one dropped.
@@ -663,7 +666,7 @@ impl ConnectedBroker for ConnectedNatsBroker {
         let reconnected = stats.connects.load(Ordering::Relaxed) > connects.max(1);
         // Queued after the round trip, since the drain ends the connection task without waiting
         // for the server.
-        let drained = timeout_at(deadline, client.drain()).await;
+        let drained = timeout_at(deadline, close(client)).await;
         written?;
         if reconnected {
             return Err(NatsError::Shutdown(
@@ -721,6 +724,30 @@ async fn confirm_received(client: &Client, deadline: Instant) -> bool {
         "the server did not confirm the last messages sent before the stop"
     );
     false
+}
+
+/// How long the close first waits for one of its flushes before it sends another.
+const FLUSH_PATIENCE: Duration = Duration::from_millis(1);
+
+/// The longest wait between those flushes, so a disconnected client queues few of them.
+const FLUSH_PATIENCE_CAP: Duration = Duration::from_millis(100);
+
+/// Drains the client and returns once it takes nothing more.
+async fn close(client: &Client) -> Result<(), DrainError> {
+    client.drain().await?;
+    // A drain is only queued, and until the connection task drops its command queue a publish or
+    // an acknowledgement is taken and then lost. A flush waits for the task. It fails with
+    // `FlushError` when the task dropped it unserved while the queue still takes commands, and
+    // with `SendError` only once the queue is gone for good. A flush that races that moment can
+    // stay in the dropped queue and never be answered, so each one is waited for a bounded time.
+    let mut patience = FLUSH_PATIENCE;
+    loop {
+        match timeout(patience, client.flush()).await {
+            Ok(Err(err)) if err.kind() == FlushErrorKind::SendError => return Ok(()),
+            Ok(_) => {}
+            Err(_) => patience = (patience * 2).min(FLUSH_PATIENCE_CAP),
+        }
+    }
 }
 
 // By-subject subscription capability: the runtime's default `Name` source resolves through this

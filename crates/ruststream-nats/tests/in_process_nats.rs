@@ -501,21 +501,38 @@ async fn settling_after_the_connection_closed_is_refused() {
         .subscribe_with(JetStreamSubject::new("orders.late", "ORDERS"))
         .await
         .expect("subscribe");
-    broker
-        .publisher(NatsPublish)
-        .message(&raw(b"x"))
-        .to("orders.late")
-        .publish()
-        .await
-        .expect("publish");
+    for _ in 0..4 {
+        broker
+            .publisher(NatsPublish)
+            .message(&raw(b"x"))
+            .to("orders.late")
+            .publish()
+            .await
+            .expect("publish");
+    }
     let mut stream = Box::pin(subscriber.stream());
-    let msg = next_message(&mut stream).await;
+    let acked = next_message(&mut stream).await;
+    let requeued = next_message(&mut stream).await;
+    let dropped = next_message(&mut stream).await;
+    let delayed = next_message(&mut stream).await;
     drop(stream);
     drop(subscriber);
 
     broker.shutdown().await.expect("shutdown");
 
-    assert!(matches!(msg.ack().await, Err(AckError::Broker(_))));
+    assert!(matches!(acked.ack().await, Err(AckError::Broker(_))));
+    assert!(matches!(
+        requeued.nack(true).await,
+        Err(AckError::Broker(_))
+    ));
+    assert!(matches!(
+        dropped.nack(false).await,
+        Err(AckError::Broker(_))
+    ));
+    assert!(matches!(
+        delayed.nack_after(Duration::from_secs(1)).await,
+        Err(AckError::Broker(_))
+    ));
 }
 
 // ------------------------------------------------------------------------------ streams

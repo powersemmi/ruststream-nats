@@ -16,11 +16,12 @@ A JetStream consumer reports how many times it has delivered a message, so the c
 Every delivery counts: a `retry`, a [`retry_after`](./retry-after.md), and a redelivery after [`ack_wait`](./ack-wait.md).
 A Core subject delivers each message once, so the framework counts the copies it publishes, in [`RETRY_COUNT_HEADER`](api:ruststream::runtime::RETRY_COUNT_HEADER).
 Under a cap every retry on a Core subject travels as such a copy, an immediate one too.
-The delivery that reaches the cap goes to the [dead-letter subject](./dead-letters.md), or is terminated when the mount site names none.
-The cap is the framework's own: the consumer the crate creates leaves `max_deliver` at the server's default, unlimited, so the server delivers a retried message again until the cap ends it.
-A consumer made apart from the service keeps its own `max_deliver`.
-Where that is below `max_attempts(n)`, the server stops first: the message is neither retried nor sent to the dead letter.
-Set `max_deliver` to `n` or more, or leave it unlimited.
+A retry of the delivery that reaches the cap goes to the [dead-letter subject](./dead-letters.md), or is terminated when the mount site names none.
+On JetStream the cap acts when the handler answers: a delivery the handler never answers counts, and it comes back while the server has deliveries left.
+
+A JetStream consumer has a limit of its own, [`max_deliver`](./max-deliver.md), named on the descriptor or set by an operator.
+The smaller of the two spends a delivery.
+A consumer with such a limit names a dead letter, or the message the server gives up on stays in the stream, unread.
 
 ## Example
 

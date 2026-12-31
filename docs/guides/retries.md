@@ -12,7 +12,9 @@ This guide retries a delivery now or later, caps the attempts and keeps what kee
 
 NATS has no dead-letter mechanism.
 JetStream can cap the deliveries of a message, but it sends the last one nowhere.
-So the mount site declares the cap and the dead-letter subject, and the framework applies them to both models.
+So the mount site declares the dead-letter subject, and a delivery that runs out of attempts is published there.
+The dead letter is that published message.
+The cap is [`max_attempts`](../components/settlement/retries.md) at the mount site, or, on a stream, the consumer's [`max_deliver`](../components/settlement/max-deliver.md) as well.
 
 The example is a payments service that settles payments and sends refunds through a bank.
 It keeps its dead letters in a stream of their own:
@@ -64,12 +66,16 @@ A silent bank is asked again at once with `retry`, and a declined card is droppe
 
 [`max_attempts`](../components/settlement/retries.md) counts every delivery of one payment, the first included.
 On a JetStream consumer the count is the server's own, so an [`ack_wait`](../components/settlement/ack-wait.md) that ran out counts too.
-The fifth delivery is not retried: [`dead_letter`](api:ruststream::runtime::RouterWith::dead_letter) publishes it to `dead.payments`, payload and headers as they arrived.
+The fifth delivery is not retried: [`dead_letter`](api:ruststream::runtime::RouterWith::dead_letter) publishes it to `dead.payments`, with its payload and headers.
+The consumer's own limit, [`max_deliver`](../components/settlement/max-deliver.md), spends a delivery the same way where it is the smaller one.
+A consumer with such a limit names a dead letter, or the message the server gives up on stays in the stream, unread.
+On a stream, a dead letter with no limit anywhere takes the first `retry()`, and a `retry_after` comes back without end, so a limit is named beside it.
 A dropped payment settles and goes nowhere, so the dead letters hold only the payments that ran out of attempts.
-A capped consumer without a dead-letter subject terminates its last delivery.
+Without a dead-letter subject, `max_attempts` terminates the last delivery, and the server's limit alone leaves the message in the stream.
 
-`dead.payments` is a plain publish, and Core NATS keeps nothing nobody reads.
-The `DEAD` stream stores it, so a dead letter waits until someone looks at it.
+The `DEAD` stream stores `dead.payments`, so the crate waits for it to confirm the dead letter and only then acknowledges the payment.
+[Dead letters](../components/settlement/dead-letters.md) covers what happens without a confirmation.
+The dead letter of a refund is a plain Core publish, and Core NATS keeps nothing nobody reads, so the same stream keeps `dead.refunds`.
 No subject the app reads matches a dead-letter subject, or a spent delivery would come back to the handler that gave up on it.
 
 ## Reading the dead letters

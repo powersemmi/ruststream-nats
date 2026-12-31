@@ -13,7 +13,8 @@ import TabItem from '@theme/TabItem';
 
 NATS 没有死信机制。
 JetStream 可以限定一条消息的投递次数，但不会把最后一次投递发往任何地方。
-因此由挂载点声明上限和死信 subject，框架把它们应用到两种模型上。
+因此由挂载点声明死信 subject，用完尝试次数的投递发布到那里。
+上限是挂载点上的 [`max_attempts`](../components/settlement/retries.md)，在流上还有消费者的 [`max_deliver`](../components/settlement/max-deliver.md)。
 
 示例是一个支付服务，它通过银行结清付款并发出退款。
 它把死信保存在一个专用的流中：
@@ -65,12 +66,16 @@ nats stream add DEAD --subjects 'dead.*' --defaults
 
 [`max_attempts`](../components/settlement/retries.md) 统计一笔付款的每次投递，第一次也算在内。
 在 JetStream 消费者上，这个次数就是服务器自己统计的次数，所以耗尽的 [`ack_wait`](../components/settlement/ack-wait.md) 也计算在内。
-第五次投递不再重试：[`dead_letter`](api:ruststream::runtime::RouterWith::dead_letter) 把它发布到 `dead.payments`，载荷和消息头保持到达时的样子。
+第五次投递不再重试：[`dead_letter`](api:ruststream::runtime::RouterWith::dead_letter) 把它连同载荷和消息头发布到 `dead.payments`。
+消费者自己的上限 [`max_deliver`](../components/settlement/max-deliver.md) 较小时，同样会让投递耗尽。
+设了这种上限的消费者要声明死信 subject，否则服务器放弃投递的消息会留在流中，无人读取。
+在流上，声明了死信 subject 而任何地方都没有上限时，第一次 `retry()` 就把投递发往那里，`retry_after` 则让它无休止地回来，所以要同时指定一个上限。
 被丢弃的付款完成结算，不会去任何地方，所以死信中只有用完了尝试次数的付款。
-设了上限却没有死信 subject 的消费者，会终止它的最后一次投递。
+没有死信 subject 时，`max_attempts` 终止最后一次投递，只有服务器上限时消息留在流中。
 
-`dead.payments` 是一次普通发布，而 Core NATS 不保存无人读取的消息。
-`DEAD` 流保存它，所以死信会一直等到有人查看。
+`DEAD` 流保存 `dead.payments`，因此 crate 等流确认死信后才确认这笔付款。
+没有确认时会发生什么，见 [Dead letters](../components/settlement/dead-letters.md) 一页。
+退款的死信是一次普通的 Core 发布，而 Core NATS 不保存无人读取的消息，所以同一个流也保存 `dead.refunds`。
 应用读取的任何 subject 都不与死信 subject 匹配，否则用完尝试次数的投递会回到放弃了它的处理器。
 
 ## 读取死信 {/* #reading-the-dead-letters */}

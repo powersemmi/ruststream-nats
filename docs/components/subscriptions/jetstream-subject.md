@@ -26,6 +26,7 @@ The settings, and their values on a consumer the service creates; a [durable](./
 | [`deliver_policy`](./deliver-policy.md) | `DeliverPolicy::All` | where a new consumer starts |
 | [`max_ack_pending`](./max-ack-pending.md) | 1024 | how many deliveries the consumer holds unacknowledged |
 | [`ack_wait`](../settlement/ack-wait.md) | 30 seconds | how long the server waits for a settlement before it delivers again |
+| [`max_deliver`](../settlement/max-deliver.md) | no limit | how many times the server delivers a message |
 | [`pull_expires`](./batches.md) | 5 seconds, or the consumer's `max_expires` if less | how long an empty batch waits for a message |
 
 The subscription's name is the subject the descriptor names.

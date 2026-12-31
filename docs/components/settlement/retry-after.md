@@ -23,6 +23,8 @@ An orderly stop waits for the copy, up to the app's [`shutdown_timeout`](api:rus
 A crash, a kill, or a stop that the timeout cuts short loses it.
 A [`CoreWildcard`](../subscriptions/core-wildcard.md) reads many subjects, so its mount site names where the copy goes with [`out_retry`](./out-retry.md).
 A [cap](./retries.md) declared at the mount site ends the retries of one message.
+On JetStream the consumer's [`max_deliver`](./max-deliver.md) ends them too, and a `retry_after` of a spent delivery goes to the [dead letter](./dead-letters.md) at once.
+With a dead letter and no limit anywhere, a `retry_after` comes back without end.
 
 ## Example
 

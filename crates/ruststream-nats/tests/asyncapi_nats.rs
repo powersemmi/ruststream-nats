@@ -37,6 +37,7 @@ async fn confirm(order: &Order) -> HandlerOutcome {
         .filter_subject("orders.stored.eu")
         .ack_wait(NonZeroDuration::from_secs(nonzero!(10)))
         .max_ack_pending(64)
+        .max_deliver(nonzero!(5u32))
         .deliver_policy(DeliverPolicy::New)
 )]
 async fn store(order: &Order) -> HandlerOutcome {
@@ -166,6 +167,7 @@ fn a_consumer_describes_itself_under_an_extension() {
     assert_eq!(channel["filterSubject"], "orders.stored.eu");
     assert_eq!(channel["ackWaitSeconds"], 10.0);
     assert_eq!(channel["maxAckPending"], 64);
+    assert_eq!(channel["maxDeliver"], 5);
     assert_eq!(channel["deliverPolicy"], "new");
     // An extension is not a binding, so it carries no version of the specification's.
     assert!(channel["bindingVersion"].is_null());
@@ -186,7 +188,12 @@ fn a_consumer_reports_only_the_settings_the_service_names() {
     let channel = &document["channels"]["orders.audited"]["bindings"]["x-ruststream-jetstream"];
 
     assert_eq!(channel["durable"], "audit");
-    for unnamed in ["ackWaitSeconds", "maxAckPending", "deliverPolicy"] {
+    for unnamed in [
+        "ackWaitSeconds",
+        "maxAckPending",
+        "maxDeliver",
+        "deliverPolicy",
+    ] {
         assert!(channel.get(unnamed).is_none(), "{unnamed}: {channel}");
     }
 }

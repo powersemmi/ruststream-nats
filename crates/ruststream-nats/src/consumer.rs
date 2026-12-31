@@ -1,6 +1,7 @@
 //! How a `JetStream` subscription opens its consumer: one that is missing is created, and one that
 //! exists keeps every setting the service does not name.
 
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use async_nats::jetstream::consumer::{AckPolicy, Config, DeliverPolicy, PullConsumer, pull};
@@ -27,6 +28,7 @@ pub struct NamedSettings<'a> {
     pub filter_subject: &'a str,
     pub ack_wait: Option<Duration>,
     pub max_ack_pending: Option<i64>,
+    pub max_deliver: Option<NonZeroU32>,
     pub deliver_policy: Option<DeliverPolicy>,
 }
 
@@ -39,6 +41,8 @@ impl NamedSettings<'_> {
             ack_wait: self.ack_wait.unwrap_or(DEFAULT_ACK_WAIT),
             max_ack_pending: self.max_ack_pending.unwrap_or(DEFAULT_MAX_ACK_PENDING),
             deliver_policy: self.deliver_policy.unwrap_or(DeliverPolicy::All),
+            // Zero is how the client writes no limit.
+            max_deliver: self.max_deliver.map_or(0, |max| i64::from(max.get())),
             ..Default::default()
         }
     }
@@ -273,6 +277,14 @@ async fn keep(
         .filter(|max| *max != current.max_ack_pending)
     {
         fields.insert("max_ack_pending".to_owned(), max.into());
+        changed = true;
+    }
+    if let Some(max) = named
+        .max_deliver
+        .map(|max| i64::from(max.get()))
+        .filter(|max| *max != current.max_deliver)
+    {
+        fields.insert("max_deliver".to_owned(), max.into());
         changed = true;
     }
     if let Some(policy) = named

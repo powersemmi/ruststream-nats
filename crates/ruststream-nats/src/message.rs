@@ -238,13 +238,23 @@ impl JetStreamMessage {
     }
 
     /// Settles a delivery the handler asks to have again, now or after `delay`. A spent one does
-    /// not come back: it goes to the dead letter, or ends without one.
+    /// not come back: it goes to the dead letter, or ends without one. Where nothing bounds the
+    /// deliveries, a retry at once takes the dead letter too, and a delayed one comes back.
     async fn retry(self, delay: Option<Duration>) -> Result<(), AckError> {
-        let spent = self.spent();
+        // Read without the delivery's count, which such a subscription has no use for.
+        let at_once = delay.is_none() && self.rule.as_deref().is_some_and(Rule::takes_first_retry);
+        let spent = if at_once {
+            Some((Verdict::Letter, None))
+        } else {
+            self.spent()
+                .map(|(verdict, delivered)| (verdict, Some(delivered)))
+        };
         let (Some(rule), Some((verdict, delivered))) = (self.rule, spent) else {
             return retry_later(self.inner, delay).await;
         };
-        rule.warn_spent(delivered);
+        if let Some(delivered) = delivered {
+            rule.warn_spent(delivered);
+        }
         match self.inner {
             JetStreamInner::Nats(inner) => match verdict {
                 Verdict::Letter => rule.send(inner, self.headers.as_ref()),

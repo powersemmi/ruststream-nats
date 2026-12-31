@@ -1735,7 +1735,91 @@ async fn never_spent(order: &Order) -> HandlerOutcome {
     HandlerOutcome::ack()
 }
 
-/// A dead letter that nothing can send is said at start, and the service starts.
+#[subscriber(JetStreamSubject::new("spent.free", "SPENT").durable("free"))]
+async fn free_at_once(order: &Order) -> HandlerOutcome {
+    let _ = order.id;
+    HandlerOutcome::retry()
+}
+
+#[subscriber(JetStreamSubject::new("spent.later", "SPENT").durable("later"))]
+async fn free_later(order: &Order) -> HandlerOutcome {
+    let _ = order.id;
+    HandlerOutcome::retry_after(Duration::from_secs(60))
+}
+
+#[subscriber(JetStreamSubject::new("spent.lost", "SPENT").durable("lost"))]
+async fn free_with_a_refused_letter(order: &Order) -> HandlerOutcome {
+    let _ = order.id;
+    HandlerOutcome::retry()
+}
+
+// With nothing to bound the deliveries a retry at once would loop, so it takes the dead letter.
+// A delayed retry is waited for and comes back.
+#[tokio::test(start_paused = true)]
+async fn a_dead_letter_nothing_bounds_takes_a_retry_at_once_and_not_a_delayed_one()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (log, _guard) = Log::capture();
+    let app =
+        RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(NatsBroker::new(URL), |b| {
+            b.include(free_at_once)
+                .dead_letter("spent.free.dead")
+                .include(free_later)
+                .dead_letter("spent.later.dead")
+        });
+    let tb = TestApp::start(app).await?;
+    for subject in ["spent.free", "spent.later"] {
+        tb.broker::<NatsBroker>()
+            .message(&Order { id: 7 })
+            .to(subject)
+            .publish()
+            .await?;
+    }
+    for _ in 0..3 {
+        tb.advance(Duration::from_secs(60)).await?;
+    }
+
+    let broker = tb.broker::<NatsBroker>();
+    broker.subscriber("spent.free").assert_called_once();
+    broker
+        .published::<Order>("spent.free.dead")
+        .assert_called_once()
+        .with(&Order { id: 7 });
+    broker.subscriber("spent.later").assert_called(4);
+    broker
+        .published::<Order>("spent.later.dead")
+        .assert_not_called();
+    assert_eq!(log.lines("WARN", "exhausted"), Vec::<String>::new());
+    tb.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_letter_nothing_bounds_is_sent_again() -> Result<(), Box<dyn std::error::Error>> {
+    let (log, _guard) = Log::capture();
+    let app =
+        RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(NatsBroker::new(URL), |b| {
+            b.include(free_with_a_refused_letter)
+                .dead_letter("not a subject")
+        });
+    let tb = TestApp::start(app).await?;
+    tb.broker::<NatsBroker>()
+        .message(&Order { id: 1 })
+        .to("spent.lost")
+        .publish()
+        .await?;
+    for _ in 0..3 {
+        tb.advance(Duration::from_secs(31)).await?;
+    }
+
+    tb.broker::<NatsBroker>()
+        .subscriber("spent.lost")
+        .assert_called(4);
+    assert_eq!(log.lines("WARN", "it comes back").len(), 4);
+    tb.shutdown().await?;
+    Ok(())
+}
+
+/// A dead letter that nothing bounds is said at start, and the service starts.
 #[tokio::test(start_paused = true)]
 async fn a_dead_letter_nothing_bounds_is_warned_about_at_start()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -1753,6 +1837,8 @@ async fn a_dead_letter_nothing_bounds_is_warned_about_at_start()
         "\"unbounded\"",
         "spent.unbounded.dead",
         "max_deliver",
+        "at once",
+        "never ends",
     ] {
         assert!(warned[0].contains(part), "no {part} in {}", warned[0]);
     }

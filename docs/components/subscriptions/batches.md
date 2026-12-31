@@ -33,7 +33,8 @@ Messages already gathered are handled first.
 After a pull the server refused, the subscription asks the server about its consumer before it sends the next one.
 It ends with one closing error when the consumer or its stream is deleted, when the consumer is deleted and made anew, or when its `max_batch` or `max_expires` now forbids the pull.
 [`on_subscription_end`](api:ruststream::runtime::RustStream::on_subscription_end) says what the service does then.
-A consumer made anew is read again once the service restarts, which `SubscriptionEnd::FailFast` and a supervisor give.
+After that end the new consumer is read once the service restarts, which `SubscriptionEnd::FailFast` and a supervisor give.
+A consumer deleted and made anew while no pull is open, for example while the handler runs, refuses nothing, and the subscription goes on with the new one.
 A leader change or a server restart leaves the subscription reading.
 A question nothing answers is repeated after a later refusal, at most once in `pull_expires`.
 Core NATS has no batch on the wire, so the client collects up to `n` deliveries and closes a short batch 10 ms after its first one.

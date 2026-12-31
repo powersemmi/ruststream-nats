@@ -1,7 +1,7 @@
 ---
 sidebar_position: 9
 title: Batches
-description: "A slice handler takes a batch: one JetStream pull fetch of the mount site's size, or a Core NATS batch the client assembles."
+description: "A slice handler takes a batch: up to the mount site's size, gathered from JetStream pull requests, or a Core NATS batch the client assembles."
 ---
 
 import Tabs from '@theme/Tabs';
@@ -9,7 +9,7 @@ import TabItem from '@theme/TabItem';
 
 # Batches
 
-A slice handler takes a batch: one JetStream pull fetch of the mount site's size, or a Core NATS batch the client assembles.
+A slice handler takes a batch: up to the mount site's size, gathered from JetStream pull requests, or a Core NATS batch the client assembles.
 
 A handler over `&[T]` is a batch handler, and [`batch(n)`](api:ruststream::runtime::SubscriberSettings::batch) at the mount site is its largest batch.
 On a [`JetStreamSubject`](./jetstream-subject.md) the consumer asks the server for up to `n` messages in pull requests.

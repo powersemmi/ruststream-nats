@@ -1,5 +1,5 @@
-//! Batches: a slice handler over a `JetStream` consumer, one pull fetch per batch. Each scenario
-//! is a test.
+//! Batches: a slice handler over a `JetStream` consumer, whose batches are gathered from pull
+//! requests. Each scenario is a test.
 //!
 //! ```text
 //! cargo test --example nats_subscriptions_batches --features testing

@@ -339,8 +339,10 @@ impl BatchSubscriber for NatsSubscriber {
     /// consumer, for 1 s at most. The stream yields one closing error and then ends when the
     /// consumer or its stream is gone, when the consumer was deleted and made anew since the
     /// subscription opened it, or when its `max_batch` or `max_expires` now forbids the refused
-    /// pull. A consumer made anew is read again only by a service started anew. Anything else,
-    /// a leader change and a server restart among it, leaves the stream reading. A question
+    /// pull. After that end only a service started anew reads the new consumer. A consumer deleted
+    /// and made anew while no pull is open, as while a handler runs, refuses nothing, and the
+    /// stream goes on with the new one. Anything else, a leader change and a server restart
+    /// among it, leaves the stream reading. A question
     /// nothing answers, as without the right above, is repeated after a later refusal, at most
     /// once in `pull_expires`.
     ///

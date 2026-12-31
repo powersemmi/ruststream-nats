@@ -119,8 +119,8 @@ impl Subscriber for CoreSubscriber {
 /// [`CoreSubject`] or [`JetStreamSubject`], or let the runtime resolve either source at startup.
 ///
 /// A handler over `&[T]` takes its deliveries in batches, and the mount site sets the largest
-/// batch with `batch(n)`. On `JetStream` one batch is one pull request for at most `n` messages,
-/// or several where the consumer's `max_batch` is below `n`; it takes what the consumer has, and
+/// batch with `batch(n)`. On `JetStream` one batch is gathered from one or more pull requests
+/// and holds at most `n` messages; it takes what the consumer has, and
 /// [`pull_expires`](crate::JetStreamSubject::pull_expires) is how long an empty one waits. Core
 /// NATS has no batch on the wire, so the client assembles one and closes a partial batch 10 ms
 /// after its first delivery.

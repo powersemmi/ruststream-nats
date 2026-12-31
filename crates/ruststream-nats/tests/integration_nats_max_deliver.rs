@@ -5,7 +5,7 @@
 
 use std::io;
 use std::pin::pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use async_nats::jetstream::consumer::{AckPolicy, Info, pull};
@@ -122,9 +122,17 @@ impl io::Write for Log {
     }
 }
 
+/// A second subscriber, never the default of any thread. With one alone, `tracing` asks only the
+/// thread that first reaches a log line whether anyone listens: a test running beside this one
+/// answers no for the whole process, and the line is never captured.
+static BESIDE: LazyLock<tracing::Dispatch> = LazyLock::new(|| {
+    tracing::Dispatch::new(tracing_subscriber::fmt().with_writer(io::sink).finish())
+});
+
 impl Log {
     /// Captures what the current thread logs, which on a current-thread runtime is everything.
     pub(crate) fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        LazyLock::force(&BESIDE);
         let log = Self::default();
         let sink = log.clone();
         let guard = tracing::subscriber::set_default(

@@ -64,7 +64,9 @@ struct Server {
     room: Semaphore,
     /// How often the original's deadline is pushed back while its letter is under way.
     progress: Duration,
-    /// How long one publish is given, its confirmation included.
+    /// How long one publish is given, its confirmation included: the connection's request
+    /// timeout. The `JetStream` context also gives up on a confirmation after its own 5 s, so a
+    /// longer request timeout does not lengthen that wait.
     patience: Duration,
 }
 

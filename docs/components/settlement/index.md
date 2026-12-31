@@ -17,7 +17,9 @@ The handler's outcome becomes the acknowledgement the server receives.
 `drop` sends `+TERM`, and the server stops delivering the message.
 In the manual form `Ok` acknowledges and `Err(outcome)` settles by the outcome.
 A delivery nobody settles comes back once the consumer's [`ack_wait`](./ack-wait.md) has passed.
-[`retry_after`](./retry-after.md) asks for the next delivery after a delay, and [`max_attempts`](./retries.md) caps how many deliveries one message gets.
+[`retry_after`](./retry-after.md) asks for the next delivery after a delay.
+[`max_attempts`](./retries.md) and the consumer's [`max_deliver`](./max-deliver.md) cap how many deliveries one message gets.
+A retry of a spent delivery goes to the [dead letter](./dead-letters.md) instead of bringing it back.
 A Core NATS subscription has no acknowledgement at all: its deliveries are processed [at most once](./at-most-once.md).
 
 ## Example

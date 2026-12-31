@@ -98,6 +98,8 @@ item's own documentation keeps the detail.
   Core NATS.
 - [retry_after][c-retry-after]: a delay the server holds on `JetStream`, and a copy the framework
   publishes on Core NATS.
+- [max_deliver][c-max-deliver]: [`JetStreamSubject::max_deliver`], how many times the server
+  delivers a message.
 - [Dead letters][c-dead-letters]: `dead_letter`, the subject a spent delivery goes to.
 - [out_retry][c-out-retry]: the subject a [`CoreWildcard`] registration sends its delayed copies
   to.
@@ -177,6 +179,7 @@ document. The codecs, the macros and the harness itself are features of the core
 [c-at-most-once]: https://powersemmi.github.io/ruststream-nats/latest/components/settlement/at-most-once/
 [c-retries]: https://powersemmi.github.io/ruststream-nats/latest/components/settlement/retries/
 [c-retry-after]: https://powersemmi.github.io/ruststream-nats/latest/components/settlement/retry-after/
+[c-max-deliver]: https://powersemmi.github.io/ruststream-nats/latest/components/settlement/max-deliver/
 [c-dead-letters]: https://powersemmi.github.io/ruststream-nats/latest/components/settlement/dead-letters/
 [c-out-retry]: https://powersemmi.github.io/ruststream-nats/latest/components/settlement/out-retry/
 [c-context]: https://powersemmi.github.io/ruststream-nats/latest/components/context/

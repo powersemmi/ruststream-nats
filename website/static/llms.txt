@@ -45,7 +45,8 @@ This site holds the guides, one page per component and the architecture of the c
 - [At most once](https://powersemmi.github.io/ruststream-nats/latest/components/settlement/at-most-once/): a Core NATS delivery, which nothing stores or acknowledges
 - [Retries](https://powersemmi.github.io/ruststream-nats/latest/components/settlement/retries/): `max_attempts`, counted by the server on JetStream and in a header on Core NATS
 - [retry_after](https://powersemmi.github.io/ruststream-nats/latest/components/settlement/retry-after/): a delay the server holds on JetStream, and a copy the framework publishes on Core NATS
-- [Dead letters](https://powersemmi.github.io/ruststream-nats/latest/components/settlement/dead-letters/): `dead_letter`, the subject a spent delivery is published to
+- [max_deliver](https://powersemmi.github.io/ruststream-nats/latest/components/settlement/max-deliver/): how many times the server delivers a message, and where the spent one goes
+- [Dead letters](https://powersemmi.github.io/ruststream-nats/latest/components/settlement/dead-letters/): `dead_letter`, the subject a spent delivery is published to, confirmed by its stream on JetStream
 - [out_retry](https://powersemmi.github.io/ruststream-nats/latest/components/settlement/out-retry/): the subject a pattern's delayed copies go to, named at the mount site
 - [JetStreamContext](https://powersemmi.github.io/ruststream-nats/latest/components/context/): a delivery's stream, consumer, sequences, delivery count and pending count, read through `Ctx<K>`
 - [NatsPublish](https://powersemmi.github.io/ruststream-nats/latest/components/publishing/): the plain Core NATS publish policy, `Publish` in the prelude

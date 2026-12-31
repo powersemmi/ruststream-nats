@@ -300,6 +300,15 @@ path = "examples/manual/nats_settlement_ack_wait.rs"
 required-features = ["testing"]
 
 [[example]]
+name = "nats_settlement_max_deliver"
+required-features = ["testing"]
+
+[[example]]
+name = "manual_nats_settlement_max_deliver"
+path = "examples/manual/nats_settlement_max_deliver.rs"
+required-features = ["testing"]
+
+[[example]]
 name = "nats_retry"
 required-features = ["testing"]
 

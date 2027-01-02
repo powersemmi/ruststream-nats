@@ -11,6 +11,7 @@ mod in_process_nats;
 mod integration_nats;
 mod integration_nats_batch;
 mod integration_nats_batch_ends;
+mod integration_nats_batch_panic;
 mod integration_nats_batch_pulls;
 mod integration_nats_batch_slow;
 mod integration_nats_consumer;

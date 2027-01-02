@@ -86,6 +86,8 @@ pub(crate) async fn until_consumer(
 /// A live connection plus a stream of its own over `ruststream.<area>.<prefix>.<unique>.>`,
 /// created here and deleted on teardown.
 pub(crate) struct JetStreamFixture {
+    /// The server both the fixture and a service under test connect to.
+    pub(crate) url: String,
     pub(crate) connected: ConnectedNatsBroker,
     pub(crate) base: String,
     pub(crate) stream: String,
@@ -94,7 +96,7 @@ pub(crate) struct JetStreamFixture {
 impl JetStreamFixture {
     /// `None` skips the test when there is no reachable server.
     pub(crate) async fn open(area: &str, prefix: &str) -> Option<Self> {
-        let (_, connected) = connect_or_skip().await?;
+        let (url, connected) = connect_or_skip().await?;
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -115,6 +117,7 @@ impl JetStreamFixture {
             .await
             .expect("create_stream failed");
         Some(Self {
+            url,
             connected,
             base,
             stream,

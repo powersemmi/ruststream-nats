@@ -599,3 +599,96 @@ async fn the_next_handler_reads_the_stated_id_live() -> Result<(), Box<dyn Error
     admin.shutdown().await?;
     outcome
 }
+
+/// The subjects of the one-attempt scenario, and where each sends its spent delivery.
+const LONE_RETRY: &str = "both-once.lone.retry";
+const LONE_DELAYED: &str = "both-once.lone.delayed";
+const CAPPED_RETRY: &str = "both-once.capped.retry";
+const CAPPED_DELAYED: &str = "both-once.capped.delayed";
+const ONCE: [(&str, &str); 4] = [
+    (LONE_RETRY, "both-once.dead.lone-retry"),
+    (LONE_DELAYED, "both-once.dead.lone-delayed"),
+    (CAPPED_RETRY, "both-once.dead.capped-retry"),
+    (CAPPED_DELAYED, "both-once.dead.capped-delayed"),
+];
+
+macro_rules! never_ready_once {
+    ($handler:ident, $subject:ident, $outcome:expr) => {
+        #[subscriber(CoreSubject::new($subject))]
+        async fn $handler(order: &Order) -> HandlerOutcome {
+            let _ = order.id;
+            $outcome
+        }
+    };
+}
+
+never_ready_once!(lone_retry, LONE_RETRY, HandlerOutcome::retry());
+never_ready_once!(
+    lone_delayed,
+    LONE_DELAYED,
+    HandlerOutcome::retry_after(DELAY)
+);
+never_ready_once!(capped_retry, CAPPED_RETRY, HandlerOutcome::retry());
+never_ready_once!(
+    capped_delayed,
+    CAPPED_DELAYED,
+    HandlerOutcome::retry_after(DELAY)
+);
+
+fn one_attempt_app(url: &str) -> RustStream {
+    RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(NatsBroker::new(url), |b| {
+        b.include(lone_retry)
+            .dead_letter(ONCE[0].1)
+            .include(lone_delayed)
+            .dead_letter(ONCE[1].1)
+            .include(capped_retry)
+            .max_attempts(nonzero!(1u32))
+            .dead_letter(ONCE[2].1)
+            .include(capped_delayed)
+            .max_attempts(nonzero!(1u32))
+            .dead_letter(ONCE[3].1)
+    })
+}
+
+/// One attempt: the handler is called once, the delivery ends at the dead letter, and the subject
+/// gets no copy of it.
+// The body is awaited on the test's own task; the harness's app carries no Send.
+#[allow(clippy::future_not_send)]
+async fn one_attempt_ends_at_the_dead_letter(tb: TestApp<()>) -> Result<(), Box<dyn Error>> {
+    for (subject, _) in ONCE {
+        tb.broker::<NatsBroker>()
+            .message(&Order { id: 1 })
+            .to(subject)
+            .publish()
+            .await?;
+    }
+    tb.advance(DELAY).await?;
+
+    let broker = tb.broker::<NatsBroker>();
+    for (subject, dead) in ONCE {
+        broker.subscriber(subject).assert_called_once();
+        broker
+            .published::<Order>(dead)
+            .assert_called_once()
+            .with(&Order { id: 1 });
+        broker.published::<Order>(subject).assert_called_once();
+    }
+
+    tb.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_attempt_on_a_core_subject_in_process() -> Result<(), Box<dyn Error>> {
+    let tb = TestApp::start(one_attempt_app("nats://localhost:4222")).await?;
+    one_attempt_ends_at_the_dead_letter(tb).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_attempt_on_a_core_subject_live() -> Result<(), Box<dyn Error>> {
+    let Some(url) = live::url("NATS_TEST_URL") else {
+        return Ok(());
+    };
+    let tb = TestApp::start_live(one_attempt_app(&url)).await?;
+    one_attempt_ends_at_the_dead_letter(tb).await
+}

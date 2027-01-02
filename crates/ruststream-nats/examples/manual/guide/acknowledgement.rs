@@ -172,8 +172,13 @@ impl Handle<Captured, (), (), (), Clients> for Refresh {
 
 // --8<-- [start:app]
 fn app() -> impl App<State = Clients> {
+    service(Clients::default())
+}
+
+/// The service over `clients`, which a test fills with its own.
+fn service(clients: Clients) -> impl App<State = Clients> {
     RustStream::new(AppInfo::new("payments", "0.1.0"))
-        .on_startup(async move |()| Ok::<_, Infallible>(Clients::default()))
+        .on_startup(async move |()| Ok::<_, Infallible>(clients))
         .with_broker(NatsBroker::new("nats://localhost:4222"), |b| {
             b.include(
                 subscriber(
@@ -202,7 +207,7 @@ mod tests {
     use ruststream::testing::{Outcome, TestApp};
     use ruststream_nats::prelude::*;
 
-    use super::{BACKOFF, Bank, Captured, Clients, Payment, app};
+    use super::{BACKOFF, Bank, Captured, Clients, Payment, app, service};
 
     fn payment(id: u64) -> Payment {
         Payment {
@@ -250,7 +255,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_busy_bank_is_asked_again_after_the_backoff() -> Result<(), Box<dyn Error>> {
-        let tb = TestApp::with_state(app(), |_| with_bank(1, 0)).await?;
+        let tb = TestApp::start(service(with_bank(1, 0))).await?;
 
         tb.broker::<NatsBroker>()
             .message(&payment(2))
@@ -279,7 +284,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_silent_bank_gets_the_payment_again_at_once() -> Result<(), Box<dyn Error>> {
-        let tb = TestApp::with_state(app(), |_| with_bank(0, 1)).await?;
+        let tb = TestApp::start(service(with_bank(0, 1))).await?;
 
         tb.broker::<NatsBroker>()
             .message(&payment(3))

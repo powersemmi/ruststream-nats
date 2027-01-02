@@ -188,8 +188,13 @@ impl Handle<Refund, (), (), (), Clients> for SendRefund {
 
 // --8<-- [start:app]
 fn app() -> impl App<State = Clients> {
+    service(Clients::default())
+}
+
+/// The service over `clients`, which a test fills with its own.
+fn service(clients: Clients) -> impl App<State = Clients> {
     RustStream::new(AppInfo::new("payments", "0.1.0"))
-        .on_startup(async move |()| Ok::<_, Infallible>(Clients::default()))
+        .on_startup(async move |()| Ok::<_, Infallible>(clients))
         .with_broker(NatsBroker::new("nats://localhost:4222"), |b| {
             b.include(
                 subscriber(
@@ -231,7 +236,7 @@ mod tests {
     use ruststream::testing::{Outcome, TestApp};
     use ruststream_nats::prelude::*;
 
-    use super::{BACKOFF, Bank, Clients, Payment, Refund, app};
+    use super::{BACKOFF, Bank, Clients, Payment, Refund, app, service};
 
     fn payment(id: u64) -> Payment {
         Payment {
@@ -252,7 +257,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_busy_bank_is_asked_again_after_the_backoff() -> Result<(), Box<dyn Error>> {
-        let tb = TestApp::with_state(app(), |_| with_bank(1, 0)).await?;
+        let tb = TestApp::start(service(with_bank(1, 0))).await?;
 
         tb.broker::<NatsBroker>()
             .message(&payment(1))
@@ -281,7 +286,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_silent_bank_sends_the_payment_to_the_dead_letters() -> Result<(), Box<dyn Error>> {
-        let tb = TestApp::with_state(app(), |_| with_bank(0, 5)).await?;
+        let tb = TestApp::start(service(with_bank(0, 5))).await?;
 
         tb.broker::<NatsBroker>()
             .message(&payment(2))
@@ -329,7 +334,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_delayed_refund_is_a_copy_on_the_named_subject() -> Result<(), Box<dyn Error>> {
-        let tb = TestApp::with_state(app(), |_| with_bank(1, 0)).await?;
+        let tb = TestApp::start(service(with_bank(1, 0))).await?;
         let refund = Refund {
             id: 4,
             card: "4242".to_owned(),
@@ -363,7 +368,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_refund_that_keeps_failing_goes_to_the_dead_letters() -> Result<(), Box<dyn Error>> {
-        let tb = TestApp::with_state(app(), |_| with_bank(0, 3)).await?;
+        let tb = TestApp::start(service(with_bank(0, 3))).await?;
         let refund = Refund {
             id: 5,
             card: "4242".to_owned(),

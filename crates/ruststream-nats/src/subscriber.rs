@@ -271,6 +271,8 @@ impl Subscriber for NatsSubscriber {
     type Message = NatsMessage;
     type Error = NatsError;
 
+    const DELIVERS_BATCHES: bool = true;
+
     fn stream(&mut self) -> impl Stream<Item = Result<Self::Message, Self::Error>> + Send + '_ {
         // Poll the inner subscription in place rather than moving it into the returned stream,
         // so `stream` can be called again after the returned stream is dropped (the runtime and

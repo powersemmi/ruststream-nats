@@ -44,4 +44,5 @@ consumer wait for an answer at once, across all its members.
 A [batch handler](../components/subscriptions/batches.md) takes up to the size the mount site
 names. On JetStream one batch is gathered from one or more fetches and takes what the consumer has;
 `pull_expires` is how long an empty one waits. On Core the batch is
-assembled on the client and closes at the size or 10 milliseconds after its first message.
+assembled on the client and closes at the size or after `batch_wait` from its first message, 10
+milliseconds by default.

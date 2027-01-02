@@ -36,14 +36,6 @@ use crate::{
     spent::Rule,
 };
 
-/// How long a partial Core NATS batch waits for further deliveries after its first one.
-///
-/// Core NATS has no wire-level batch, so its batches are assembled on the client and the deadline
-/// that closes a partial one is this crate's own choice (the batch *size* is the registration's).
-/// The window is short enough to add no meaningful latency to a batch that will not fill, and long
-/// enough to gather a burst already in flight.
-const CORE_BATCH_MAX_WAIT: Duration = Duration::from_millis(10);
-
 enum SubscriberKind {
     // Core deliveries arrive one at a time, so the capability comes from the core adapter rather
     // than from the wire; everything else reaches through it unchanged.
@@ -126,7 +118,8 @@ impl Subscriber for CoreSubscriber {
 /// and holds at most `n` messages; it takes what the consumer has, and
 /// [`pull_expires`](crate::JetStreamSubject::pull_expires) is how long an empty one waits. Core
 /// NATS has no batch on the wire, so the client assembles one and closes a partial batch 10 ms
-/// after its first delivery.
+/// after its first delivery, or after the wait
+/// [`CoreSubject::batch_wait`](crate::CoreSubject::batch_wait) names.
 ///
 /// # Examples
 ///
@@ -198,14 +191,18 @@ impl Debug for NatsSubscriber {
 }
 
 impl NatsSubscriber {
-    pub(crate) fn from_core(subject: String, inner: async_nats::Subscriber) -> Self {
+    pub(crate) fn from_core(
+        subject: String,
+        inner: async_nats::Subscriber,
+        batch_wait: Duration,
+    ) -> Self {
         Self {
             subject,
             kind: SubscriberKind::Core(
                 BufferedSubscriber::new(CoreSubscriber {
                     inner: CoreFeed::Nats(inner),
                 })
-                .max_wait(CORE_BATCH_MAX_WAIT),
+                .max_wait(batch_wait),
             ),
         }
     }
@@ -213,14 +210,14 @@ impl NatsSubscriber {
     /// A Core subscription of the in-process transport, batched on the client exactly as a live
     /// one is.
     #[cfg(feature = "testing")]
-    pub(crate) fn in_process_core(subject: String, feed: Feed) -> Self {
+    pub(crate) fn in_process_core(subject: String, feed: Feed, batch_wait: Duration) -> Self {
         Self {
             subject,
             kind: SubscriberKind::Core(
                 BufferedSubscriber::new(CoreSubscriber {
                     inner: CoreFeed::InProcess(feed),
                 })
-                .max_wait(CORE_BATCH_MAX_WAIT),
+                .max_wait(batch_wait),
             ),
         }
     }
@@ -335,8 +332,8 @@ impl BatchSubscriber for NatsSubscriber {
     /// 5 seconds more. Of several pulls, no further one is sent once `pull_expires` has passed
     /// since the first. Core NATS has no
     /// wire-level batching, so its batches are assembled on the client by the framework's
-    /// [`BufferedSubscriber`]: a batch closes at `size` deliveries or 10 ms after its first one,
-    /// whichever comes first.
+    /// [`BufferedSubscriber`]: a batch closes at `size` deliveries or the descriptor's
+    /// `batch_wait` (10 ms by default) after its first one, whichever comes first.
     ///
     /// # Errors
     ///

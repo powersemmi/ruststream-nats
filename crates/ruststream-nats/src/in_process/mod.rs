@@ -150,7 +150,7 @@ fn check_durable(name: &str) -> Result<(), NatsError> {
 pub(crate) fn route<S: NatsSubscription>(source: &S) -> Option<Route> {
     let subject = source.subject();
     match source.plan() {
-        SubscriptionPlan::Core { queue_group } => SubjectPattern::parse(subject)
+        SubscriptionPlan::Core { queue_group, .. } => SubjectPattern::parse(subject)
             .ok()
             .map(|pattern| Route::core(subject, pattern, queue_group)),
         SubscriptionPlan::JetStream {
@@ -184,7 +184,10 @@ pub(crate) fn subscribe<S: NatsSubscription>(
     let subject = source.subject();
     bus.ensure_live(subject)?;
     match source.plan() {
-        SubscriptionPlan::Core { queue_group } => {
+        SubscriptionPlan::Core {
+            queue_group,
+            batch_wait,
+        } => {
             let pattern = SubjectPattern::parse(subject).map_err(|err| {
                 NatsError::Subscribe(Box::new(SubscribeError::with_source(
                     SubscribeErrorKind::InvalidSubject,
@@ -200,7 +203,11 @@ pub(crate) fn subscribe<S: NatsSubscription>(
             }
             book.record(Route::core(subject, pattern.clone(), queue_group));
             let feed = bus.subscribe_core(pattern, queue_group);
-            Ok(NatsSubscriber::in_process_core(subject.to_owned(), feed))
+            Ok(NatsSubscriber::in_process_core(
+                subject.to_owned(),
+                feed,
+                batch_wait,
+            ))
         }
         SubscriptionPlan::JetStream {
             stream,

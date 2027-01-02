@@ -38,6 +38,7 @@ A consumer deleted and made anew while no pull is open, for example while the ha
 A leader change or a server restart leaves the subscription reading.
 A question nothing answers is repeated after a later refusal, at most once in `pull_expires`.
 Core NATS has no batch on the wire, so the client collects up to `n` deliveries and closes a short batch 10 ms after its first one.
+[`CoreSubject::batch_wait`](api:ruststream_nats::CoreSubject::batch_wait) and [`CoreWildcard::batch_wait`](api:ruststream_nats::CoreWildcard::batch_wait) change that wait.
 The subscription delivers batches itself, on JetStream and on Core NATS: mount the handler with `.batch(n)`, and [`Buffered`](api:ruststream::Buffered) over the subscription does not build.
 One outcome settles every message of the batch.
 A `Vec<HandlerOutcome>` settles message `i` with outcome `i`.

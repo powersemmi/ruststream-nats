@@ -730,3 +730,37 @@ async fn a_pull_answered_empty_before_it_expires_waits_before_the_next_one() {
     }
     fx.teardown().await;
 }
+
+// A Core batch is assembled in this client, so `batch_wait` alone decides whether two messages a
+// producer spaced well past the default 10 ms come in one batch. The size of two closes it as soon
+// as the second arrives, so the test does not sit out the wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_longer_batch_wait_gathers_spaced_core_messages() {
+    let Some(fx) = JetStreamFixture::open("batch", "wait").await else {
+        return;
+    };
+    let mut subscriber = fx
+        .connected
+        .subscribe_with(CoreSubject::new(fx.subject(LEAF)).batch_wait(Duration::from_secs(5)))
+        .await
+        .expect("subscribe failed");
+
+    {
+        let batches = pin!(subscriber.batches(nonzero!(2)));
+        let mut batches = Lent::new(batches);
+        let (batch, ()) = tokio::join!(timeout(WAIT, batches.next()), async {
+            fx.publish(LEAF, b"first").await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            fx.publish(LEAF, b"second").await;
+        });
+        let batch = batch
+            .expect("timed out waiting for batch")
+            .expect("stream ended")
+            .expect("batch error");
+        let payloads: Vec<_> = batch.iter().map(IncomingMessage::payload).collect();
+        assert_eq!(payloads, [b"first".as_slice(), b"second".as_slice()]);
+    }
+
+    drop(subscriber);
+    fx.teardown().await;
+}

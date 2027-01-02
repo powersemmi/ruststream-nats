@@ -26,6 +26,7 @@ use ruststream_nats::PARTITION_KEY_HEADER;
 use ruststream_nats::context::keys::{Delivered, StreamSequence};
 use ruststream_nats::prelude::*;
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 
 /// The address the service's broker is built with. `TestApp::start` dials nothing.
 const URL: &str = "nats://localhost:4222";
@@ -270,14 +271,138 @@ async fn a_batch_mount_names_its_size_and_the_body_is_handed_whole_batches() {
             .expect("publish");
     }
 
-    // A harness publish drives the reaction to a standstill before it returns, and the in-process
-    // transport ships a partial batch immediately rather than holding it for a deadline, so each
-    // delivery closes a batch of its own: the size caps a batch, it never holds one open.
+    // A harness publish drives the reaction to a standstill before it returns, the wait of a short
+    // Core batch included, so each delivery closes a batch of its own: the size caps a batch, it
+    // never holds one open past the wait.
     tb.broker::<NatsBroker>()
         .subscriber("orders.bulk")
         .assert_batch_sizes(&[1, 1, 1])
         .settled(HandlerOutcome::ack());
 
+    tb.shutdown().await.expect("shutdown");
+}
+
+// ------------------------------------------------- how long a short batch of a Core subject waits
+
+#[subscriber(CoreSubject::new("orders.gathered").batch_wait(Duration::from_secs(1)))]
+async fn gather(orders: &[Order]) -> HandlerOutcome {
+    let _ = orders.len();
+    HandlerOutcome::ack()
+}
+
+#[subscriber(CoreWildcard::new("regions.*").batch_wait(Duration::from_secs(1)))]
+async fn gather_regions(orders: &[Order]) -> HandlerOutcome {
+    let _ = orders.len();
+    HandlerOutcome::ack()
+}
+
+#[subscriber(CoreSubject::new("orders.urgent").batch_wait(Duration::ZERO))]
+async fn take_what_is_there(orders: &[Order]) -> HandlerOutcome {
+    let _ = orders.len();
+    HandlerOutcome::ack()
+}
+
+/// Publishes `id` to `subject` once `at` has passed on the paused clock, and returns once the
+/// reaction stands still, which for an open batch is after it closes.
+async fn publish_at(tb: &TestApp<()>, at: Duration, subject: &str, id: u64) {
+    tokio::time::sleep(at).await;
+    tb.message(&Order { id })
+        .to(subject)
+        .publish()
+        .await
+        .expect("publish");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_short_batch_of_a_core_subject_waits_as_long_as_it_was_told() {
+    let tb = TestApp::start(app!(|b| b.include(gather.batch(nonzero!(8)))))
+        .await
+        .expect("start");
+    let broker = tb.broker::<NatsBroker>();
+    let subscriber = || broker.subscriber("orders.gathered");
+    let opened = Instant::now();
+
+    tokio::join!(
+        publish_at(&tb, Duration::ZERO, "orders.gathered", 1),
+        publish_at(&tb, Duration::from_millis(100), "orders.gathered", 2),
+        async {
+            tokio::time::sleep(Duration::from_millis(999)).await;
+            subscriber().assert_batch_sizes(&[]);
+        },
+    );
+
+    assert_eq!(opened.elapsed(), Duration::from_secs(1));
+    subscriber().assert_batch_sizes(&[2]);
+    tb.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_short_batch_of_a_core_pattern_waits_as_long_as_it_was_told() {
+    let tb = TestApp::start(app!(|b| {
+        // A pattern is no destination, so a delayed copy needs one named here.
+        b.include(gather_regions.batch(nonzero!(8)))
+            .out_retry(Publish)
+            .to("regions-retry")
+    }))
+    .await
+    .expect("start");
+    let broker = tb.broker::<NatsBroker>();
+    let subscriber = || broker.subscriber("regions.*");
+    let opened = Instant::now();
+
+    tokio::join!(
+        publish_at(&tb, Duration::ZERO, "regions.north", 1),
+        publish_at(&tb, Duration::from_millis(100), "regions.south", 2),
+        async {
+            tokio::time::sleep(Duration::from_millis(999)).await;
+            subscriber().assert_batch_sizes(&[]);
+        },
+    );
+
+    assert_eq!(opened.elapsed(), Duration::from_secs(1));
+    subscriber().assert_batch_sizes(&[2]);
+    tb.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_short_batch_of_a_bare_name_waits_ten_milliseconds() {
+    let tb = TestApp::start(app!(|b| b.include(settle_bulk.batch(nonzero!(8)))))
+        .await
+        .expect("start");
+    let opened = Instant::now();
+
+    tokio::join!(
+        publish_at(&tb, Duration::ZERO, "orders.bulk", 1),
+        publish_at(&tb, Duration::from_millis(9), "orders.bulk", 2),
+    );
+
+    assert_eq!(opened.elapsed(), Duration::from_millis(10));
+    tb.broker::<NatsBroker>()
+        .subscriber("orders.bulk")
+        .assert_batch_sizes(&[2]);
+    tb.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_zero_batch_wait_takes_what_is_there_and_holds_nothing_back() {
+    let tb = TestApp::start(app!(|b| b.include(take_what_is_there.batch(nonzero!(8)))))
+        .await
+        .expect("start");
+    let broker = tb.broker::<NatsBroker>();
+    let subscriber = || broker.subscriber("orders.urgent");
+    let opened = Instant::now();
+
+    // Both are waiting before the subscription is polled: one batch.
+    tokio::join!(
+        publish_at(&tb, Duration::ZERO, "orders.urgent", 1),
+        publish_at(&tb, Duration::ZERO, "orders.urgent", 2),
+    );
+    // Alone: handed over within a timer tick, about a millisecond.
+    publish_at(&tb, Duration::ZERO, "orders.urgent", 3).await;
+
+    let waited = opened.elapsed();
+    assert!(waited <= Duration::from_millis(4), "waited {waited:?}");
+    subscriber().assert_batch_sizes(&[2, 1]);
     tb.shutdown().await.expect("shutdown");
 }
 

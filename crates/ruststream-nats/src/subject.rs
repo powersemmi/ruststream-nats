@@ -379,6 +379,10 @@ impl CoreSubject {
     /// no effect on a subscription without a batch handler. A zero takes what has already arrived
     /// and closes the batch at the runtime's next timer tick, within about a millisecond.
     ///
+    /// A batch still waiting when the service stops never reaches the handler, and Core NATS does not
+    /// deliver its messages again: a longer wait puts more of them at risk. Where none may be lost,
+    /// read a stream with [`JetStreamSubject`].
+    ///
     /// # Examples
     ///
     /// ```

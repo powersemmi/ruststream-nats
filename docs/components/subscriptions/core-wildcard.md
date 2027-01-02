@@ -14,7 +14,8 @@ import TabItem from '@theme/TabItem';
 A subject is a list of tokens separated by dots.
 `orders.*` matches `orders.created` and `orders.cancelled`, but not `orders.eu.created`.
 `orders.>` matches all three, and `>` alone matches every subject.
-[`CoreWildcard::new`](api:ruststream_nats::CoreWildcard::new) takes the pattern, and its one setting is the [queue group](./queue-group.md).
+[`CoreWildcard::new`](api:ruststream_nats::CoreWildcard::new) takes the pattern.
+Its settings are the [queue group](./queue-group.md) and [`batch_wait`](api:ruststream_nats::CoreWildcard::batch_wait), how long a short batch of a [batch handler](./batches.md) waits.
 The subscription's name is the pattern itself.
 A pattern names many subjects and none of them in particular, so the crate does not choose where a delayed retry copy goes.
 The mount site names that subject with [`out_retry(Publish).to(subject)`](../settlement/out-retry.md).

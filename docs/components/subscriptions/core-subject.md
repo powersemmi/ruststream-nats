@@ -11,7 +11,8 @@ import TabItem from '@theme/TabItem';
 
 [`CoreSubject`](api:ruststream_nats::CoreSubject) reads one Core NATS subject; it stores nothing, and a delayed copy of a delivery is published back to the subject itself.
 
-[`CoreSubject::new`](api:ruststream_nats::CoreSubject::new) takes the subject, and its one setting is the [queue group](./queue-group.md).
+[`CoreSubject::new`](api:ruststream_nats::CoreSubject::new) takes the subject.
+Its settings are the [queue group](./queue-group.md) and [`batch_wait`](api:ruststream_nats::CoreSubject::batch_wait), how long a short batch of a [batch handler](./batches.md) waits.
 The server delivers a message to every subscription on the subject at that moment and keeps nothing for later.
 A subject is published to and subscribed to under one name, so a delayed [retry](../settlement/retries.md) needs nothing from the mount site.
 A [`retry_after(delay)`](../settlement/retry-after.md) settles the delivery, and after the delay the runtime publishes a copy back to the subject.

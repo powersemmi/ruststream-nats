@@ -37,6 +37,14 @@ use crate::{ConnectedNatsBroker, error::NatsError, subscriber::NatsSubscriber};
 /// Fetch window a `JetStream` pull consumer uses when the descriptor names none.
 pub(crate) const DEFAULT_PULL_EXPIRES: Duration = Duration::from_secs(5);
 
+/// How long a short Core batch waits for more deliveries when the descriptor names nothing.
+///
+/// Core NATS has no wire-level batch, so its batches are assembled on the client and the deadline
+/// that closes a partial one is this crate's own choice (the batch *size* is the registration's).
+/// The window is short enough to add no meaningful latency to a batch that will not fill, and long
+/// enough to gather a burst already in flight.
+const CORE_BATCH_MAX_WAIT: Duration = Duration::from_millis(10);
+
 /// A [`Duration`] that is known not to be zero.
 ///
 /// [`JetStreamSubject::pull_expires`] and [`JetStreamSubject::ack_wait`] take one. A fetch that
@@ -138,6 +146,7 @@ impl From<NonZeroDuration> for Duration {
 pub enum SubscriptionPlan<'a> {
     Core {
         queue_group: Option<&'a str>,
+        batch_wait: Duration,
     },
     JetStream {
         stream: &'a str,
@@ -287,8 +296,9 @@ pub(crate) fn publish_destination(subject: &str) -> Result<RedeliveryAddress, Na
 
 /// One subject subscribed to over Core NATS.
 ///
-/// Core NATS delivers to whoever is subscribed at that moment and stores nothing, so the only
-/// setting it has is the queue group that load-balances a subject across several subscribers.
+/// Core NATS delivers to whoever is subscribed at that moment and stores nothing. Its settings are
+/// the queue group that load-balances a subject across several subscribers, and how long a short
+/// batch of a batch handler waits.
 /// Reading a stream instead is [`JetStreamSubject`]; reading many subjects at once is
 /// [`CoreWildcard`].
 ///
@@ -338,6 +348,7 @@ pub(crate) fn publish_destination(subject: &str) -> Result<RedeliveryAddress, Na
 pub struct CoreSubject {
     subject: String,
     queue_group: Option<String>,
+    batch_wait: Duration,
 }
 
 impl CoreSubject {
@@ -346,6 +357,7 @@ impl CoreSubject {
         Self {
             subject: subject.into(),
             queue_group: None,
+            batch_wait: CORE_BATCH_MAX_WAIT,
         }
     }
 
@@ -353,6 +365,54 @@ impl CoreSubject {
     /// member instead of all of them.
     pub fn queue_group(mut self, name: impl Into<String>) -> Self {
         self.queue_group = Some(name.into());
+        self
+    }
+
+    /// Caps how long a short batch waits for more deliveries after its first one. Defaults to
+    /// 10 ms.
+    ///
+    /// Core NATS delivers one message at a time, so a batch handler's `batch(n)` is honoured by
+    /// collecting deliveries on the client; how big a batch may be is the registration's word,
+    /// and this is the other half of the trade-off - the ceiling on how long a batch that never
+    /// fills keeps its deliveries. Raise it on a quiet subject where fuller batches are worth the
+    /// wait; lower it where a batch arriving late costs more than a batch arriving short. It has
+    /// no effect on a subscription without a batch handler. A zero takes what has already arrived
+    /// and closes the batch at the runtime's next timer tick, within about a millisecond.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # mod demo {
+    /// use std::time::Duration;
+    ///
+    /// use ruststream_nats::prelude::*;
+    /// use serde::Deserialize;
+    ///
+    /// #[derive(Deserialize)]
+    /// struct Reading {
+    ///     celsius: f64,
+    /// }
+    ///
+    /// // A sensor reports rarely, so a batch waits up to a second to fill before it is stored.
+    /// #[subscriber(CoreSubject::new("readings").batch_wait(Duration::from_secs(1)))]
+    /// async fn store(readings: &[Reading]) -> HandlerOutcome {
+    ///     let total: f64 = readings.iter().map(|reading| reading.celsius).sum();
+    ///     tracing::info!(count = readings.len(), total, "stored");
+    ///     HandlerOutcome::ack()
+    /// }
+    ///
+    /// #[ruststream::app]
+    /// fn app() -> impl App {
+    ///     RustStream::new(AppInfo::new("telemetry", "0.1.0"))
+    ///         .with_broker(NatsBroker::new("nats://localhost:4222"), |b| {
+    ///             b.include(store.batch(nonzero!(500)))
+    ///         })
+    /// }
+    /// # }
+    /// # fn main() {}
+    /// ```
+    pub fn batch_wait(mut self, batch_wait: Duration) -> Self {
+        self.batch_wait = batch_wait;
         self
     }
 
@@ -367,6 +427,7 @@ impl Sealed for CoreSubject {
     fn plan(&self) -> SubscriptionPlan<'_> {
         SubscriptionPlan::Core {
             queue_group: self.queue_group.as_deref(),
+            batch_wait: self.batch_wait,
         }
     }
 }
@@ -426,6 +487,7 @@ impl Sealed for CoreSubject {
 pub struct CoreWildcard {
     subject: String,
     queue_group: Option<String>,
+    batch_wait: Duration,
 }
 
 impl CoreWildcard {
@@ -434,6 +496,7 @@ impl CoreWildcard {
         Self {
             subject: subject.into(),
             queue_group: None,
+            batch_wait: CORE_BATCH_MAX_WAIT,
         }
     }
 
@@ -441,6 +504,46 @@ impl CoreWildcard {
     /// [`CoreSubject::queue_group`] does for one subject.
     pub fn queue_group(mut self, name: impl Into<String>) -> Self {
         self.queue_group = Some(name.into());
+        self
+    }
+
+    /// Caps how long a short batch waits for more deliveries after its first one, exactly as
+    /// [`CoreSubject::batch_wait`] does for one subject. Defaults to 10 ms.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # mod demo {
+    /// use std::time::Duration;
+    ///
+    /// use ruststream_nats::prelude::*;
+    /// use serde::Deserialize;
+    ///
+    /// #[derive(Deserialize)]
+    /// struct Reading {
+    ///     celsius: f64,
+    /// }
+    ///
+    /// #[subscriber(CoreWildcard::new("readings.*").batch_wait(Duration::from_secs(1)))]
+    /// async fn store(readings: &[Reading]) -> HandlerOutcome {
+    ///     tracing::info!(count = readings.len(), "stored");
+    ///     HandlerOutcome::ack()
+    /// }
+    ///
+    /// #[ruststream::app]
+    /// fn app() -> impl App {
+    ///     RustStream::new(AppInfo::new("telemetry", "0.1.0"))
+    ///         .with_broker(NatsBroker::new("nats://localhost:4222"), |b| {
+    ///             b.include(store.batch(nonzero!(500)))
+    ///                 .out_retry(Publish)
+    ///                 .to("readings.retry")
+    ///         })
+    /// }
+    /// # }
+    /// # fn main() {}
+    /// ```
+    pub fn batch_wait(mut self, batch_wait: Duration) -> Self {
+        self.batch_wait = batch_wait;
         self
     }
 
@@ -455,6 +558,7 @@ impl Sealed for CoreWildcard {
     fn plan(&self) -> SubscriptionPlan<'_> {
         SubscriptionPlan::Core {
             queue_group: self.queue_group.as_deref(),
+            batch_wait: self.batch_wait,
         }
     }
 }
@@ -939,7 +1043,10 @@ mod tests {
         opts.ensure_subject().expect("core ok");
         assert!(matches!(
             opts.plan(),
-            SubscriptionPlan::Core { queue_group: None }
+            SubscriptionPlan::Core {
+                queue_group: None,
+                ..
+            }
         ));
     }
 
@@ -949,7 +1056,8 @@ mod tests {
         assert!(matches!(
             opts.plan(),
             SubscriptionPlan::Core {
-                queue_group: Some("workers")
+                queue_group: Some("workers"),
+                ..
             }
         ));
     }

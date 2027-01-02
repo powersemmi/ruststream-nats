@@ -572,9 +572,10 @@ impl ConnectedNatsBroker {
     ) -> Result<NatsSubscriber, NatsError> {
         let subject = source.subject();
         match source.plan() {
-            SubscriptionPlan::Core { queue_group } => {
-                self.subscribe_core(subject, queue_group).await
-            }
+            SubscriptionPlan::Core {
+                queue_group,
+                batch_wait,
+            } => self.subscribe_core(subject, queue_group, batch_wait).await,
             SubscriptionPlan::JetStream {
                 stream,
                 consumer,
@@ -591,6 +592,7 @@ impl ConnectedNatsBroker {
         &self,
         subject: &str,
         queue_group: Option<&str>,
+        batch_wait: Duration,
     ) -> Result<NatsSubscriber, NatsError> {
         let client = self.connection().live_client(subject)?;
         let subject = subject.to_owned();
@@ -613,7 +615,7 @@ impl ConnectedNatsBroker {
             .flush()
             .await
             .map_err(|err| NatsError::Subscribe(Box::new(err)))?;
-        Ok(NatsSubscriber::from_core(subject, inner))
+        Ok(NatsSubscriber::from_core(subject, inner, batch_wait))
     }
 
     async fn subscribe_jetstream(
